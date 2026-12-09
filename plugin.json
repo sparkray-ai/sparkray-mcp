@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "description": "Official MCP server for SparkRay: browse the live model catalog, get exact USD quotes, create image, video, audio and text tasks, and collect the results.",
   "author": {
-    "name": "Sonovista Technology Limited",
+    "name": "SparkRay",
     "url": "https://sparkray.ai"
   },
   "homepage": "https://sparkray.ai/docs/mcp",
