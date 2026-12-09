@@ -1,0 +1,20 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "sparkray-mcp",
+  "version": "0.1.0",
+  "description": "Official MCP server for SparkRay: browse the live model catalog, get exact USD quotes, create image, video, audio and text tasks, and collect the results.",
+  "author": {
+    "name": "Sonovista Technology Limited",
+    "url": "https://sparkray.ai"
+  },
+  "homepage": "https://sparkray.ai/docs/mcp",
+  "repository": "https://github.com/sparkray-ai/sparkray-mcp",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "sparkray",
+    "image-generation",
+    "video-generation",
+    "model-catalog"
+  ]
+}

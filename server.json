@@ -1,0 +1,46 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.sparkray-ai/mcp",
+  "title": "SparkRay MCP",
+  "description": "Unified multimodal AI generation APIs (image, video, audio, text) with USD quotes and confirmation before paid requests.",
+  "version": "0.1.0",
+  "websiteUrl": "https://sparkray.ai/",
+  "repository": {
+    "url": "https://github.com/sparkray-ai/sparkray-mcp",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.sparkray.ai/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Bearer token formatted as 'Bearer sk-sr-...' using your SparkRay API key.",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ]
+    }
+  ],
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "@sparkray/mcp",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "SPARKRAY_API_KEY",
+          "description": "Your SparkRay API key. Hosted inference uses prepaid USD usage billing.",
+          "isRequired": true,
+          "isSecret": true,
+          "format": "string"
+        }
+      ]
+    }
+  ]
+}

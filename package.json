@@ -1,0 +1,66 @@
+{
+  "name": "@sparkray/mcp",
+  "version": "0.1.0",
+  "description": "Official MCP server for SparkRay \u2014 local stdio CLI and hosted Streamable HTTP server (mcp.sparkray.ai)",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sparkray-ai/sparkray-mcp.git"
+  },
+  "homepage": "https://sparkray.ai",
+  "bugs": {
+    "url": "https://sparkray.ai/contact"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "main": "./dist/src/mcp/server.js",
+  "types": "./dist/src/mcp/server.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/mcp/server.d.ts",
+      "import": "./dist/src/mcp/server.js"
+    },
+    "./stdio": {
+      "types": "./dist/src/mcp/stdio.d.ts",
+      "import": "./dist/src/mcp/stdio.js"
+    },
+    "./http": {
+      "types": "./dist/src/mcp/http.d.ts",
+      "import": "./dist/src/mcp/http.js"
+    }
+  },
+  "bin": {
+    "sparkray-mcp": "dist/src/mcp/stdio.js",
+    "sparkray-mcp-http": "dist/src/mcp/http.js",
+    "mcp": "dist/src/mcp/stdio.js"
+  },
+  "files": [
+    "dist/src",
+    "README.md",
+    "SECURITY.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/generate-package-version.mjs && tsc -p tsconfig.json",
+    "typecheck": "node scripts/generate-package-version.mjs && tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/node": "2.0.0",
+    "@modelcontextprotocol/server": "2.0.0",
+    "@sparkray/sdk": "^0.1.0",
+    "zod": "4.5.4"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.0.0",
+    "@types/node": "26.4.0",
+    "prettier": "3.9.6",
+    "typescript": "5.9.3"
+  },
+  "mcpName": "io.github.sparkray-ai/mcp"
+}
