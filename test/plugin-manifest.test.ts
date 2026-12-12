@@ -59,3 +59,47 @@ void test("mcp.json launches the binary this package actually ships", () => {
     `mcp.json should invoke one of the binaries in package.json: ${binaries.join(", ")}`,
   );
 });
+
+const serverJson = readJson("server.json");
+
+void test("server.json agrees with package.json and advertises only the local stdio package", () => {
+  assert.equal(serverJson["name"], packageJson["mcpName"]);
+  assert.equal(serverJson["version"], packageJson["version"]);
+  assert.equal(serverJson["remotes"], undefined, "no hosted endpoint is advertised");
+  const packages = serverJson["packages"] as Array<Record<string, unknown>>;
+  assert.equal(packages.length, 1);
+  assert.equal(packages[0]!["identifier"], packageJson["name"]);
+  assert.equal(packages[0]!["version"], packageJson["version"]);
+  assert.deepEqual(packages[0]!["transport"], { type: "stdio" });
+  const env = packages[0]!["environmentVariables"] as Array<Record<string, unknown>>;
+  assert.deepEqual(
+    env.map((entry) => entry["name"]),
+    ["SPARKRAY_API_KEY"],
+  );
+  assert.equal(env[0]!["isSecret"], true);
+});
+
+void test("no manifest or package file claims a hosted or keyless connection", () => {
+  for (const name of ["package.json", "server.json", "plugin.json", "mcp.json", "glama.json", "SECURITY.md"]) {
+    const text = readFileSync(new URL(name, repoRoot), "utf8");
+    assert.equal(/mcp\.sparkray\.ai/.test(text), false, `${name} names a hosted endpoint`);
+    assert.equal(/oauth|keyless/i.test(text), false, `${name} claims a keyless connection`);
+  }
+});
+
+void test("the README documents every tool and no removed one", async () => {
+  const { SPARKRAY_MCP_TOOLS } = await import("../src/mcp/server.js");
+  const readme = readFileSync(new URL("README.md", repoRoot), "utf8");
+  for (const tool of SPARKRAY_MCP_TOOLS) assert.ok(readme.includes(tool), `README misses ${tool}`);
+  for (const gone of [
+    "sparkray_characters_list",
+    "sparkray_character_get",
+    "sparkray_assets_usage_get",
+    "quoteId",
+    "maxCharge",
+    "retentionSeconds",
+    "mcp.sparkray.ai",
+  ]) {
+    assert.equal(readme.includes(gone), false, `README still mentions ${gone}`);
+  }
+});

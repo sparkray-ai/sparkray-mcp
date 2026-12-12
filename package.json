@@ -1,7 +1,7 @@
 {
   "name": "@sparkray/mcp",
-  "version": "0.1.0",
-  "description": "Official MCP server for SparkRay \u2014 local stdio CLI and hosted Streamable HTTP server (mcp.sparkray.ai)",
+  "version": "0.2.0",
+  "description": "Official MCP server for SparkRay: model catalog, free USD quotes, and guarded paid tasks over local stdio",
   "type": "module",
   "license": "MIT",
   "repository": {

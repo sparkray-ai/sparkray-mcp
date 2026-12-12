@@ -1175,7 +1175,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
       {
         title: "Upload a local file to SparkRay",
         description:
-          "Read a file from this computer, upload it, and return the sparkray:// URI to put in a model input field. Use this whenever the user refers to a file on their machine. Images (JPEG, PNG, WebP, GIF) up to 10 MiB; MP4/WebM video and MP3/WAV audio up to 90 MiB; reference documents (PDF, Word, Excel, PowerPoint, Keynote, Pages, Numbers, TXT, Markdown) up to 90 MiB for fields such as reference_file_url. Public HTTPS media URLs need no upload at all — pass them straight to the model input when its schema accepts a URL.",
+          "Read a file from this computer, upload it, and return the sparkray:// URI to put in a model input field. Use this whenever the user refers to a file on their machine. Images, video, audio, reference documents and LoRA weights are recognised by extension; the server sets the size limit per upload. Uploads are temporary (at most a day). No task is created and nothing is charged for generation. Public HTTPS media URLs need no upload at all — pass them straight to the model input when its schema accepts a URL.",
         inputSchema: z.object({
           path: z
             .string()
