@@ -108,7 +108,7 @@ void test("loopback MCP HTTP enforces auth and completes a modern handshake", as
     });
     await client.connect(transport);
     const tools = await client.listTools();
-    assert.equal(tools.tools.length, 22);
+    assert.equal(tools.tools.length, 19);
     assert.ok(tools.tools.some((tool) => tool.name === "sparkray_usage_get"));
     assert.ok(tools.tools.some((tool) => tool.name === "sparkray_tasks_list"));
     assert.ok(tools.tools.some((tool) => tool.name === "sparkray_task_create"));
@@ -134,7 +134,7 @@ void test("remote Streamable HTTP mode authenticates per-caller API key and bloc
             code: 200,
             msg: "ok",
             request_id: "req_remote_1",
-            data: { available: "42.00", held: "0.00", total: "42.00" },
+            data: { balance: "42.00", available: "42.00", held: "0.00", currency: "USD" },
           }),
         );
       },
@@ -156,7 +156,7 @@ void test("remote Streamable HTTP mode authenticates per-caller API key and bloc
     const root = await fetch(new URL("/", handle.url));
     assert.equal(root.status, 200);
     const rootBody = (await root.json()) as { endpoint: string };
-    assert.equal(rootBody.endpoint, "https://mcp.sparkray.ai/mcp");
+    assert.equal(rootBody.endpoint, "/mcp");
 
     const missingAuth = await fetch(handle.url, {
       method: "POST",

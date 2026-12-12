@@ -329,18 +329,19 @@ void test("an unrecognised extension is refused before any request, naming docum
   }
 });
 
-void test("the upload tool accepts every content type the bundled contract lists", async () => {
-  // The bundled contract arrives with each SDK release, so this goes red on the first upgrade that
-  // adds an upload type the tool's enum does not know - the gap that kept documents out.
+void test("the upload tool covers every example content type the bundled contract gives", async () => {
+  // The contract no longer restricts the upload content type (the server accepts any media type
+  // and the model decides when the task input is validated). The tool's list is a local choice for
+  // inferring types from extensions; it must at least cover every example the contract gives.
   const contract = await readOpenApiContract();
-  const block = /UploadURLRequest:[\s\S]*?contentType: \{[^}]*enum: \[([^\]]+)\]/.exec(contract);
-  assert.ok(block?.[1], "UploadURLRequest.contentType enum not found in the bundled contract");
+  const block = /UploadURLRequest:[\s\S]*?contentType:[\s\S]*?examples: \[([^\]]+)\]/.exec(contract);
+  assert.ok(block?.[1], "UploadURLRequest.contentType examples not found in the bundled contract");
   const listed = block[1].split(",").map((value) => value.trim());
-  assert.ok(listed.includes("image/png"), "the parsed enum is not the upload one");
+  assert.ok(listed.includes("image/png"), "the parsed list is not the upload one");
   for (const contentType of listed) {
     assert.ok(
       (UPLOAD_CONTENT_TYPES as readonly string[]).includes(contentType),
-      `the contract accepts ${contentType} but sparkray_upload_file refuses it`,
+      `the contract gives ${contentType} as an example but sparkray_upload_file refuses it`,
     );
   }
 });

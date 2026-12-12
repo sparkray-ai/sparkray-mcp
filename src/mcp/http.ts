@@ -22,7 +22,7 @@ export interface SparkRayMcpHttpOptions extends Omit<SparkRayMcpFactoryOptions, 
   port?: number;
   token?: string;
   /**
-   * Enable multi-tenant remote Streamable HTTP mode (used on https://mcp.sparkray.ai).
+   * Enable multi-tenant remote Streamable HTTP mode for a self-hosted deployment.
    * In remote mode, callers authenticate per request with `Authorization: Bearer <SPARKRAY_API_KEY>`,
    * request-state tokens are isolated per caller key, and local server file uploads are disabled.
    */
@@ -121,7 +121,7 @@ export async function startHttpServer(
   const host = options.host ?? process.env.SPARKRAY_MCP_HOST ?? (remoteMode ? "0.0.0.0" : "127.0.0.1");
   if (!remoteMode && !isLoopbackHost(host)) {
     throw new Error(
-      "remote MCP HTTP is disabled: set SPARKRAY_MCP_REMOTE_MODE=1 (or remoteMode: true) for hosted multi-tenant Streamable HTTP",
+      "remote MCP HTTP is disabled: set SPARKRAY_MCP_REMOTE_MODE=1 (or remoteMode: true) for multi-tenant remote Streamable HTTP",
     );
   }
 
@@ -212,7 +212,7 @@ export async function startHttpServer(
           JSON.stringify({
             service: "sparkray-mcp",
             transport: "streamable-http",
-            endpoint: "https://mcp.sparkray.ai/mcp",
+            endpoint: "/mcp",
             docs: "https://sparkray.ai/docs/mcp",
             status: "https://status.sparkray.ai",
           }),

@@ -15,9 +15,6 @@ const ASSET_TOOLS = [
   "sparkray_asset_save",
   "sparkray_asset_rename",
   "sparkray_asset_delete",
-  "sparkray_assets_usage_get",
-  "sparkray_characters_list",
-  "sparkray_character_get",
 ];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -74,30 +71,14 @@ function asset(id: string, overrides: Record<string, unknown> = {}) {
     contentType: "image/png",
     bytes: 1843201,
     source: "task_output",
-    sourceId: "job_1",
+    sourceId: "sr_1",
     createdAt: "2026-10-11T08:20:11Z",
     updatedAt: "2026-10-11T08:20:11Z",
-    previewUrl: "https://preview.example/private",
+    url: "https://preview.example/private",
     favorite: false,
-    model: "bytedance/seedream-5.0-pro/text-to-image",
-    modelName: "Seedream 5.0 Pro",
+    tags: [],
+    model: "family/model",
     ...overrides,
-  };
-}
-
-function character(id: string, imageIds: string[]) {
-  const images = imageIds.map((imageId) => asset(imageId));
-  return {
-    id,
-    kind: "character",
-    name: "Mia",
-    note: "",
-    coverAssetId: imageIds[0] ?? "",
-    cover: images[0] ?? null,
-    assets: images,
-    count: images.length,
-    createdAt: "2026-10-12T08:00:00Z",
-    updatedAt: "2026-10-12T08:00:00Z",
   };
 }
 
@@ -110,7 +91,7 @@ async function connect(
   const handler = createMcpHandler(
     createSparkRayMcpFactory({
       client: new SparkRayClient({
-        apiKey: "sk_mcp_assets",
+        apiKey: "sk-sr-test_0000",
         apiBaseUrl: "http://127.0.0.1:4031/api/v1",
         serviceBaseUrl: "http://127.0.0.1:4031",
         fetch: fetchImplementation,
@@ -154,115 +135,134 @@ function text(result: Awaited<ReturnType<Client["callTool"]>>): string {
   return first?.type === "text" ? first.text : "";
 }
 
-void test("the asset tools are registered with honest annotations and explain sparkray://a/", async () => {
-  for (const name of ASSET_TOOLS) {
-    assert.ok((SPARKRAY_MCP_TOOLS as readonly string[]).includes(name), `${name} is missing`);
-  }
+void test("the asset tools are registered with honest annotations, and removed routes are gone", async () => {
   const connection = await connect(recorder([]).fetch);
   try {
     const { tools } = await connection.client.listTools();
+    for (const name of ASSET_TOOLS) assert.ok((SPARKRAY_MCP_TOOLS as readonly string[]).includes(name));
     const byName = new Map(tools.map((tool) => [tool.name, tool]));
     assert.equal(byName.get("sparkray_assets_list")?.annotations?.readOnlyHint, true);
-    assert.equal(byName.get("sparkray_assets_usage_get")?.annotations?.readOnlyHint, true);
     assert.equal(byName.get("sparkray_asset_save")?.annotations?.readOnlyHint, false);
     assert.equal(byName.get("sparkray_asset_delete")?.annotations?.destructiveHint, true);
     assert.equal(byName.get("sparkray_asset_rename")?.annotations?.destructiveHint, false);
-    assert.match(byName.get("sparkray_assets_list")?.description ?? "", /sparkray:\/\/a\/<id>/);
-    assert.match(byName.get("sparkray_asset_save")?.description ?? "", /exactly one source/);
-    assert.match(byName.get("sparkray_asset_delete")?.description ?? "", /no undo/);
-    for (const name of ["sparkray_characters_list", "sparkray_character_get"]) {
-      const tool = byName.get(name);
-      assert.equal(tool?.annotations?.readOnlyHint, true, `${name} must be read-only`);
-      assert.equal(tool?.annotations?.destructiveHint, false);
-      assert.match(tool?.description ?? "", /in the order given, into the reference image field/);
-      assert.match(tool?.description ?? "", /sparkray:\/\/p\/<id>/);
+    assert.match(byName.get("sparkray_assets_list")?.description ?? "", /sparkray:\/\/a\//);
+    for (const gone of ["sparkray_assets_usage_get", "sparkray_characters_list", "sparkray_character_get"]) {
+      assert.equal(byName.has(gone), false, `${gone} has no route in the contract`);
     }
   } finally {
     await connection.close();
   }
 });
 
-void test("assets_list maps its filters onto the API and returns the page", async () => {
+void test("assets_list maps its filters onto the API and returns every item", async () => {
   const api = recorder([
-    envelope({ items: [asset("ast_1"), asset("ast_doc", { kind: "document" })], nextCursor: "c2" }),
+    envelope({
+      items: [asset("ast_1")],
+      usage: { count: 1, bytes: 1843201 },
+      limits: { maxCount: 100, maxBytes: 1, maxFileBytes: 1, nameMaxChars: 120 },
+      nextCursor: null,
+    }),
   ]);
   const connection = await connect(api.fetch);
   try {
     const result = await connection.client.callTool({
       name: "sparkray_assets_list",
-      arguments: { kind: "image", source: ["task_output", "upload"], query: "hero", cursor: "c1" },
+      arguments: { kind: "image", source: "task_output", query: "hero", favorite: true, sort: "name" },
     });
-    // An unknown kind must not fail the output schema: the set of kinds is open.
     assert.equal(result.isError, undefined, text(result));
-    const url = api.calls[0]?.url;
-    assert.equal(url?.pathname, "/api/v1/assets");
-    assert.equal(url?.searchParams.get("kind"), "image");
-    assert.equal(url?.searchParams.get("source"), "task_output,upload");
-    assert.equal(url?.searchParams.get("q"), "hero");
-    assert.equal(url?.searchParams.get("cursor"), "c1");
-    assert.equal(url?.searchParams.get("limit"), "20", "a short default page keeps context small");
-    const page = (result.structuredContent as { result: { items: Array<{ uri: string }> } }).result;
-    assert.deepEqual(
-      page.items.map((item) => item.uri),
-      ["sparkray://a/ast_1", "sparkray://a/ast_doc"],
-    );
+    const url = api.calls[0]!.url;
+    assert.equal(url.pathname, "/api/v1/assets");
+    assert.equal(url.searchParams.get("kind"), "image");
+    assert.equal(url.searchParams.get("source"), "task_output");
+    assert.equal(url.searchParams.get("q"), "hero");
+    assert.equal(url.searchParams.get("favorite"), "true");
+    assert.equal(url.searchParams.get("sort"), "name");
+    const listed = (result.structuredContent as { result: { items: Array<{ uri: string }> } }).result;
+    assert.equal(listed.items[0]?.uri, "sparkray://a/ast_1");
   } finally {
     await connection.close();
   }
 });
 
-void test("asset_save from a task output defaults to the first output and adds a key", async () => {
-  const api = recorder([envelope(asset("ast_1")), envelope(asset("ast_2"))]);
+void test("asset_save from a task output sends the output key and an idempotency key", async () => {
+  const api = recorder([envelope(asset("ast_2"))]);
   const connection = await connect(api.fetch);
   try {
-    const first = await connection.client.callTool({
+    const result = await connection.client.callTool({
       name: "sparkray_asset_save",
-      arguments: { taskId: "job_1", name: "Hero" },
+      arguments: { taskId: "sr_1", key: "out/1.png", name: "Hero" },
     });
-    const second = await connection.client.callTool({
-      name: "sparkray_asset_save",
-      arguments: { taskId: "job_1", key: "out/2.png", idempotencyKey: "replay-me" },
-    });
-    assert.equal(first.isError, undefined, text(first));
-    assert.equal(second.isError, undefined, text(second));
+    assert.equal(result.isError, undefined, text(result));
     assert.equal(api.calls[0]?.method, "POST");
-    assert.deepEqual(api.calls[0]?.body, {
-      source: "task_output",
-      taskId: "job_1",
-      index: 0,
-      name: "Hero",
-    });
+    assert.equal(api.calls[0]?.url.pathname, "/api/v1/assets");
+    assert.deepEqual(api.calls[0]?.body, { source: "task_output", taskId: "sr_1", key: "out/1.png", name: "Hero" });
     assert.match(api.calls[0]?.headers.get("idempotency-key") ?? "", UUID);
-    assert.deepEqual(api.calls[1]?.body, {
-      source: "task_output",
-      taskId: "job_1",
-      key: "out/2.png",
-    });
-    assert.equal(api.calls[1]?.headers.get("idempotency-key"), "replay-me");
-    assert.match(text(first), /sparkray:\/\/a\/ast_1/);
   } finally {
     await connection.close();
   }
 });
 
-void test("asset_save refuses an ambiguous source before calling the API", async () => {
+void test("asset_save refuses an ambiguous or removed source before calling the API", async () => {
   const api = recorder([]);
   const connection = await connect(api.fetch);
   try {
-    for (const args of [
-      {},
-      { taskId: "job_1", url: "https://cdn.example/a.png" },
-      { url: "https://cdn.example/a.png", index: 1 },
-      { taskId: "job_1", index: 0, key: "a.png" },
-      { fileId: "fil_1", contentType: "image/png" },
-    ]) {
+    const both = await connection.client.callTool({
+      name: "sparkray_asset_save",
+      arguments: { taskId: "sr_1", fileId: "fil_1" },
+    });
+    assert.equal(both.isError, true);
+    const keyOnly = await connection.client.callTool({
+      name: "sparkray_asset_save",
+      arguments: { fileId: "fil_1", key: "out/1.png" },
+    });
+    assert.equal(keyOnly.isError, true);
+    let urlRefused = false;
+    try {
       const result = await connection.client.callTool({
         name: "sparkray_asset_save",
-        arguments: args,
+        arguments: { url: "https://example.com/a.png" },
       });
-      assert.equal(result.isError, true, JSON.stringify(args));
+      urlRefused = result.isError === true;
+    } catch {
+      urlRefused = true;
     }
+    assert.equal(urlRefused, true, "saving from a URL is not in the contract");
     assert.equal(api.calls.length, 0);
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("asset_rename sends a PATCH with the new name", async () => {
+  const api = recorder([envelope(asset("ast_1", { name: "Renamed" }))]);
+  const connection = await connect(api.fetch);
+  try {
+    const result = await connection.client.callTool({
+      name: "sparkray_asset_rename",
+      arguments: { assetId: "sparkray://a/ast_1", name: "Renamed" },
+    });
+    assert.equal(result.isError, undefined, text(result));
+    assert.equal(api.calls[0]?.method, "PATCH");
+    assert.equal(api.calls[0]?.url.pathname, "/api/v1/assets/ast_1");
+    assert.deepEqual(api.calls[0]?.body, { name: "Renamed" });
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("a refusal reaches the model with its reason and request ID, and a 403 is not retried", async () => {
+  const api = recorder([failure(403, "ASSET_UNAVAILABLE"), failure(403)]);
+  const connection = await connect(api.fetch, "accept", [], 2);
+  try {
+    const result = await connection.client.callTool({
+      name: "sparkray_asset_save",
+      arguments: { fileId: "fil_1" },
+    });
+    assert.equal(result.isError, true);
+    const details = JSON.parse(text(result)) as Record<string, unknown>;
+    assert.equal(details.status, 403);
+    assert.equal(details.requestId, "req_mcp_fail");
+    assert.equal(api.calls.length, 1, "403 is never retried");
   } finally {
     await connection.close();
   }
@@ -331,7 +331,7 @@ void test("asset_delete sends nothing when declined and deletes after confirmati
     assert.equal(result.isError, true);
     assert.match(text(result), /the asset was not deleted/);
     assert.equal(declinedApi.calls.length, 0);
-    assert.match(messages[0] ?? "", /not reversible/);
+    assert.match(messages[0] ?? "", /cannot be undone/);
     assert.equal(messages[0]?.includes("Idempotency-Key"), false);
   } finally {
     await declined.close();
@@ -353,240 +353,3 @@ void test("asset_delete sends nothing when declined and deletes after confirmati
   }
 });
 
-void test("asset_rename and assets_usage_get reach their routes", async () => {
-  const plan = {
-    id: "free",
-    name: "Free",
-    minTopupUsd: "0",
-    maxBytes: 0,
-    maxCount: 0,
-    maxFileBytes: 0,
-  };
-  const api = recorder([
-    envelope(asset("ast_1", { name: "Hero v2" })),
-    envelope({
-      tier: plan,
-      usage: { count: 0, bytes: 0 },
-      limits: {
-        tier: "free",
-        maxCount: 0,
-        maxBytes: 0,
-        maxFileBytes: 0,
-        globalMaxBytes: 0,
-        nameMaxChars: 80,
-      },
-      full: true,
-      nextTier: { ...plan, id: "plus", name: "Plus", minTopupUsd: "10", maxBytes: 524288000 },
-      tiers: [plan],
-      dailyCreateLimit: 200,
-      createdToday: 0,
-      scope: {
-        workspaceId: "ws_team",
-        personal: false,
-        role: "billing",
-        canWrite: false,
-        canTopUp: false,
-      },
-    }),
-  ]);
-  const connection = await connect(api.fetch);
-  try {
-    const renamed = await connection.client.callTool({
-      name: "sparkray_asset_rename",
-      arguments: { assetId: "ast_1", name: "Hero v2" },
-    });
-    const usage = await connection.client.callTool({
-      name: "sparkray_assets_usage_get",
-      arguments: {},
-    });
-    assert.equal(renamed.isError, undefined, text(renamed));
-    assert.equal(usage.isError, undefined, text(usage));
-    assert.deepEqual(
-      api.calls.map((call) => `${call.method} ${call.url.pathname}`),
-      ["PATCH /api/v1/assets/ast_1", "GET /api/v1/assets/usage"],
-    );
-    assert.deepEqual(api.calls[0]?.body, { name: "Hero v2" });
-    const result = (
-      usage.structuredContent as {
-        result: {
-          full: boolean;
-          nextTier: { name: string };
-          scope: { personal: boolean; canTopUp: boolean };
-          lifetimeTopupUsd?: string;
-        };
-      }
-    ).result;
-    assert.equal(result.full, true);
-    assert.equal(result.nextTier.name, "Plus");
-    assert.equal(result.scope.personal, false);
-    assert.equal(result.scope.canTopUp, false);
-    // A team key without top-up rights gets no amounts, and the schema must accept their absence.
-    assert.equal(result.lifetimeTopupUsd, undefined);
-  } finally {
-    await connection.close();
-  }
-});
-
-void test("a refusal reaches the model with its reason, and a 403 is not retried", async () => {
-  const api = recorder([
-    failure(400, "asset_library_locked"),
-    failure(403, "asset_workspace_forbidden"),
-    failure(403),
-  ]);
-  const connection = await connect(api.fetch, "accept", [], 2);
-  try {
-    const locked = await connection.client.callTool({
-      name: "sparkray_asset_save",
-      arguments: { url: "https://cdn.example/a.png" },
-    });
-    assert.equal(locked.isError, true);
-    const lockedDetails = JSON.parse(text(locked)) as { status: number; reason: string };
-    assert.equal(lockedDetails.status, 400);
-    assert.equal(lockedDetails.reason, "asset_library_locked");
-
-    const forbidden = await connection.client.callTool({
-      name: "sparkray_assets_list",
-      arguments: {},
-    });
-    const forbiddenDetails = JSON.parse(text(forbidden)) as {
-      status: number;
-      code: number;
-      reason: string;
-      requestId: string;
-    };
-    assert.deepEqual(forbiddenDetails, {
-      error: "refused by the asset library",
-      type: "SparkRayApiError",
-      status: 403,
-      code: 403,
-      reason: "asset_workspace_forbidden",
-      requestId: "req_mcp_fail",
-    });
-
-    const bare = await connection.client.callTool({
-      name: "sparkray_assets_usage_get",
-      arguments: {},
-    });
-    const bareDetails = JSON.parse(text(bare)) as Record<string, unknown>;
-    assert.equal(bareDetails.status, 403);
-    assert.equal("reason" in bareDetails, false, "no reason is invented when the server sent none");
-    assert.equal(api.calls.length, 3, "each 403 was sent once even with retries enabled");
-  } finally {
-    await connection.close();
-  }
-});
-
-void test("assets_list sends favorite, folder, character and sort filters", async () => {
-  const api = recorder([
-    envelope({ items: [asset("ast_1", { favorite: true })] }),
-    envelope({ items: [] }),
-  ]);
-  const connection = await connect(api.fetch);
-  try {
-    const result = await connection.client.callTool({
-      name: "sparkray_assets_list",
-      arguments: {
-        favorite: true,
-        collectionId: "col_moodboard",
-        entityId: "ety_mia",
-        sort: "size",
-      },
-    });
-    assert.equal(result.isError, undefined, text(result));
-    const query = api.calls[0]?.url.searchParams;
-    assert.equal(query?.get("favorite"), "true");
-    assert.equal(query?.get("collectionId"), "col_moodboard");
-    assert.equal(query?.get("entityId"), "ety_mia");
-    assert.equal(query?.get("sort"), "size");
-    const page = (result.structuredContent as { result: { items: Array<{ favorite: boolean }> } })
-      .result;
-    assert.equal(page.items[0]?.favorite, true);
-
-    // Counter-proof: favorite false is its own filter and must reach the API.
-    await connection.client.callTool({
-      name: "sparkray_assets_list",
-      arguments: { favorite: false },
-    });
-    assert.equal(api.calls[1]?.url.searchParams.get("favorite"), "false");
-    assert.equal(api.calls[1]?.url.searchParams.has("sort"), false);
-  } finally {
-    await connection.close();
-  }
-});
-
-void test("assets_list refuses an unknown sort locally and passes a stale cursor's 400 through", async () => {
-  const api = recorder([failure(400)]);
-  const connection = await connect(api.fetch, "accept", [], 2);
-  try {
-    const invalid = await connection.client.callTool({
-      name: "sparkray_assets_list",
-      arguments: { sort: "biggest" },
-    });
-    assert.equal(invalid.isError, true);
-    assert.equal(api.calls.length, 0, "an unknown sort must not reach the API");
-
-    const stale = await connection.client.callTool({
-      name: "sparkray_assets_list",
-      arguments: { sort: "oldest", cursor: "name-c2" },
-    });
-    assert.equal(stale.isError, true);
-    const details = JSON.parse(text(stale)) as { status: number; requestId: string };
-    assert.equal(details.status, 400);
-    assert.equal(details.requestId, "req_mcp_fail");
-    assert.equal(api.calls.length, 1, "a rejected cursor is not retried");
-    assert.equal(api.calls[0]?.url.searchParams.get("cursor"), "name-c2");
-  } finally {
-    await connection.close();
-  }
-});
-
-void test("characters_list and character_get read characters with their images in order", async () => {
-  const api = recorder([
-    envelope({ items: [character("ety_mia", ["ast_front", "ast_side"])], nextCursor: "ec2" }),
-    envelope(character("ety_mia", ["ast_front", "ast_side"])),
-  ]);
-  const connection = await connect(api.fetch);
-  try {
-    const listed = await connection.client.callTool({
-      name: "sparkray_characters_list",
-      arguments: { assetId: "sparkray://a/ast_front" },
-    });
-    assert.equal(listed.isError, undefined, text(listed));
-    assert.equal(api.calls[0]?.url.pathname, "/api/v1/assets/entities");
-    assert.equal(api.calls[0]?.url.searchParams.get("assetId"), "ast_front");
-    assert.equal(api.calls[0]?.url.searchParams.get("limit"), "20");
-
-    const one = await connection.client.callTool({
-      name: "sparkray_character_get",
-      arguments: { characterId: "ety_mia" },
-    });
-    assert.equal(one.isError, undefined, text(one));
-    assert.equal(api.calls[1]?.url.pathname, "/api/v1/assets/entities/ety_mia");
-    const character = (one.structuredContent as { result: { assets: Array<{ uri: string }> } })
-      .result;
-    assert.deepEqual(
-      character.assets.map((image) => image.uri),
-      ["sparkray://a/ast_front", "sparkray://a/ast_side"],
-    );
-  } finally {
-    await connection.close();
-  }
-});
-
-void test("an unknown character is a 404 reported to the model and not retried", async () => {
-  const api = recorder([failure(404)]);
-  const connection = await connect(api.fetch, "accept", [], 2);
-  try {
-    const missing = await connection.client.callTool({
-      name: "sparkray_character_get",
-      arguments: { characterId: "ety_gone" },
-    });
-    assert.equal(missing.isError, true);
-    const details = JSON.parse(text(missing)) as { status: number; code: number };
-    assert.equal(details.status, 404);
-    assert.equal(details.code, 404);
-    assert.equal(api.calls.length, 1);
-  } finally {
-    await connection.close();
-  }
-});

@@ -16,9 +16,12 @@ interface ConnectedMcp {
   close: () => Promise<void>;
 }
 
+/** How the simulated user answers a confirmation; "none" = the client cannot confirm at all. */
+type UserAnswer = "accept" | "decline" | "cancel" | "accept-unchecked" | "none";
+
 async function connectMcp(
   options: SparkRayMcpFactoryOptions,
-  confirmation: "accept" | "decline" = "accept",
+  confirmation: UserAnswer = "accept",
   messages: string[] = [],
 ): Promise<ConnectedMcp> {
   const handler = createMcpHandler(createSparkRayMcpFactory(options), {
@@ -28,20 +31,31 @@ async function connectMcp(
   const clientTransport = new StreamableHTTPClientTransport(new URL("http://sparkray-mcp.test/mcp"), {
     fetch: (url, init) => handler.fetch(new Request(url, init)),
   });
+  const canConfirm = confirmation !== "none";
   const client = new Client(
     { name: "sparkray-devkit-test", version: "1.0.0" },
     {
-      capabilities: { elicitation: {} },
+      capabilities: canConfirm ? { elicitation: {} } : {},
       versionNegotiation: { mode: { pin: "2026-07-28" } },
-      inputRequired: { autoFulfill: true, maxRounds: 3 },
+      ...(canConfirm ? { inputRequired: { autoFulfill: true, maxRounds: 3 } } : {}),
     },
   );
-  client.setRequestHandler("elicitation/create", (request) => {
-    if (request.params.mode === "form") messages.push(request.params.message);
-    return confirmation === "accept"
-      ? { action: "accept", content: { confirm: true } }
-      : { action: "decline" };
-  });
+  if (canConfirm) {
+    client.setRequestHandler("elicitation/create", (request) => {
+      if (request.params.mode === "form" || request.params.mode === undefined)
+        messages.push(request.params.message);
+      switch (confirmation) {
+        case "accept":
+          return { action: "accept", content: { confirm: true } };
+        case "accept-unchecked":
+          return { action: "accept", content: { confirm: false } };
+        case "decline":
+          return { action: "decline" };
+        default:
+          return { action: "cancel" };
+      }
+    });
+  }
   await client.connect(clientTransport);
   return {
     client,
@@ -54,7 +68,7 @@ async function connectMcp(
 
 function apiClient(fetchImplementation: typeof fetch): SparkRayClient {
   return new SparkRayClient({
-    apiKey: "sk_mcp_secret",
+    apiKey: "sk-sr-test_0000",
     apiBaseUrl: "http://127.0.0.1:4030/api/v1",
     serviceBaseUrl: "http://127.0.0.1:4030",
     fetch: fetchImplementation,
@@ -62,67 +76,137 @@ function apiClient(fetchImplementation: typeof fetch): SparkRayClient {
   });
 }
 
-void test("modern MCP discovery exposes the complete focused surface", async () => {
-  const fetchImplementation: typeof fetch = () =>
-    Promise.resolve(
-      Response.json({ code: 500, msg: "unused", request_id: "req_unused" }, { status: 500 }),
-    );
-  const connection = await connectMcp({
-    client: apiClient(fetchImplementation),
-    stateSecret: "0123456789abcdef0123456789abcdef",
-  });
-  try {
-    const tools = await connection.client.listTools();
-    assert.deepEqual(tools.tools.map((tool) => tool.name).sort(), [...SPARKRAY_MCP_TOOLS].sort());
-    const createTool = tools.tools.find((tool) => tool.name === "sparkray_task_create");
-    assert.equal(createTool?.annotations?.readOnlyHint, false);
-    assert.equal(createTool?.annotations?.idempotentHint, true);
-    const matureInput = (
-      createTool?.inputSchema as
-        | {
-            properties?: { mature?: { description?: string } };
-          }
-        | undefined
-    )?.properties?.mature;
-    assert.equal(matureInput, undefined);
-    for (const tool of tools.tools) {
-      const output = tool.outputSchema as {
-        properties?: { result?: Record<string, unknown> };
-      };
-      const result = output.properties?.result;
-      assert.ok(result, `${tool.name} must describe structuredContent.result`);
-      assert.ok(
-        Object.keys(result).length > 0,
-        `${tool.name} must expose a concrete result schema`,
+interface SeenRequest {
+  method: string;
+  path: string;
+  search: string;
+  headers: Headers;
+  body: Record<string, unknown> | undefined;
+}
+
+type Route = (request: SeenRequest) => Response | Promise<Response>;
+
+/** A stub SparkRay API: routes are "METHOD /path"; every request is recorded. */
+function stubApi(routes: Record<string, Route>): { client: SparkRayClient; seen: SeenRequest[] } {
+  const seen: SeenRequest[] = [];
+  const fetchImplementation: typeof fetch = async (input, init) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    const method = (init?.method ?? "GET").toUpperCase();
+    const rawBody = typeof init?.body === "string" ? init.body : undefined;
+    const request: SeenRequest = {
+      method,
+      path: url.pathname,
+      search: url.search,
+      headers: new Headers(init?.headers),
+      body: rawBody === undefined ? undefined : (JSON.parse(rawBody) as Record<string, unknown>),
+    };
+    seen.push(request);
+    const route = routes[`${method} ${url.pathname}`];
+    if (!route) {
+      return Response.json(
+        { error: { message: `no stub for ${method} ${url.pathname}`, type: "invalid_request_error", code: "not_found", param: null } },
+        { status: 404 },
       );
     }
+    return route(request);
+  };
+  return { client: apiClient(fetchImplementation), seen };
+}
 
-    const resources = await connection.client.listResources();
-    assert.deepEqual(resources.resources.map((resource) => resource.uri).sort(), [
-      "sparkray://contract/openapi",
-      "sparkray://docs/index",
-    ]);
-    const contract = await connection.client.readResource({ uri: "sparkray://contract/openapi" });
-    const contractContent = contract.contents[0];
-    assert.ok(contractContent && "text" in contractContent);
-    assert.match(contractContent.text, /^openapi: 3\.1\.0/m);
+const STATE_SECRET = "0123456789abcdef0123456789abcdef";
+const MODEL = "family/model";
 
-    const prompts = await connection.client.listPrompts();
-    assert.deepEqual(
-      prompts.prompts.map((prompt) => prompt.name),
-      ["sparkray_generation_workflow"],
-    );
-    const prompt = await connection.client.getPrompt({
-      name: "sparkray_generation_workflow",
-      arguments: { goal: "create an image" },
+function envelope(data: unknown, status = 200): Response {
+  return Response.json(
+    { code: 200, msg: status === 202 ? "accepted" : "success", data, request_id: "req_stub" },
+    { status },
+  );
+}
+
+function jobError(status: number, code: number, msg: string, reason?: string): Response {
+  return Response.json(
+    { code, msg, request_id: "req_err", ...(reason ? { data: { reason } } : {}) },
+    { status, headers: { "X-SparkRay-Request-Id": "req_err" } },
+  );
+}
+
+function unifiedError(status: number, type: string, code: string, message: string): Response {
+  return Response.json(
+    { error: { message, type, code, param: null } },
+    { status, headers: { "X-SparkRay-Request-Id": "req_unified_err" } },
+  );
+}
+
+function quote(fields: Record<string, unknown> = {}): Route {
+  return () =>
+    envelope({
+      serverTime: "2026-12-12T00:00:00Z",
+      model: MODEL,
+      amountUsd: "0.050000000",
+      amount: "0.050000000",
+      currency: "USD",
+      unit: "per_image",
+      quantity: "1",
+      priceType: "estimate",
+      ...fields,
     });
-    const firstContent = prompt.messages[0]?.content;
-    assert.equal(firstContent?.type, "text");
-    if (firstContent?.type === "text") assert.match(firstContent.text, /Do not invent fields/);
-  } finally {
-    await connection.close();
-  }
-});
+}
+
+/** POST /v1/tasks: same Idempotency-Key ⇒ the original task, as the server does. */
+function createRoute(): { route: Route; created: () => number } {
+  const byKey = new Map<string, string>();
+  return {
+    created: () => byKey.size,
+    route: (request) => {
+      const key = request.headers.get("idempotency-key") ?? "";
+      let taskId = byKey.get(key);
+      if (!taskId) {
+        taskId = `sr_${byKey.size + 1}`;
+        byKey.set(key, taskId);
+      }
+      return Response.json(
+        {
+          taskId,
+          id: taskId,
+          model: MODEL,
+          state: "queued",
+          estimatedCost: String(request.body?.expectedCost ?? "0.050000000"),
+          createdAt: "2026-12-12T00:00:00Z",
+        },
+        { status: 202, headers: { "X-SparkRay-Request-Id": "req_create" } },
+      );
+    },
+  };
+}
+
+function taskRecord(fields: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    taskId: "sr_1",
+    model: MODEL,
+    state: "succeeded",
+    cost: "0.050000000",
+    settled: true,
+    createdAt: "2026-12-12T00:00:00Z",
+    deadlineAt: "2026-12-12T00:20:00Z",
+    contentState: "present",
+    retention: { source: "platform" },
+    ...fields,
+  };
+}
+
+function errorText(result: unknown): Record<string, unknown> {
+  const content = (result as { content: Array<{ type: string; text: string }> }).content;
+  return JSON.parse(content[0]!.text) as Record<string, unknown>;
+}
+
+function structured<T = Record<string, unknown>>(result: unknown): T {
+  return (result as { structuredContent: { result: T } }).structuredContent.result;
+}
+
+const paidPaths = (seen: SeenRequest[]): string[] =>
+  seen
+    .filter((request) => request.method === "POST" && (request.path === "/v1/tasks" || request.path === "/api/v1/jobs/retry"))
+    .map((request) => request.path);
 
 void test("a 404 from /readyz on the public surface is not reported as a fault, and whoever reads it can tell why", async () => {
   // A colleague reviewing this read the 404 as "the readiness endpoint needs fixing" and suggested
@@ -236,393 +320,6 @@ void test("read-only docs tool returns structured first-party results", async ()
       };
       assert.equal(naturalStructured.result?.[0]?.slug, expectedSlug, query);
     }
-  } finally {
-    await connection.close();
-  }
-});
-
-void test("usage tool preserves key scope, UTC filters and exact settled USD without prechecks", async () => {
-  const paths: string[] = [];
-  const messages: string[] = [];
-  const report = {
-    from: "2026-08-31",
-    to: "2026-09-07",
-    currency: "USD",
-    totalCalls: 3,
-    totalSpend: "0.123456789",
-    days: [{ day: "2026-09-01", calls: 3, succeeded: 1, failed: 1, spend: "0.123456789" }],
-    models: [
-      { model: "example/model/edit", calls: 3, succeeded: 1, failed: 1, spend: "0.123456789" },
-    ],
-  };
-  const connection = await connectMcp(
-    {
-      client: apiClient((input, init) => {
-        const url = new URL(
-          typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
-        );
-        paths.push(url.pathname + url.search);
-        assert.equal(init?.method, "GET");
-        assert.equal(url.pathname, "/api/v1/usage");
-        assert.equal(new Headers(init?.headers).get("authorization"), "Bearer sk_mcp_secret");
-        assert.equal(init?.body, undefined);
-        if (url.searchParams.get("from") === "2026-01-01") {
-          return Promise.resolve(
-            Response.json(
-              {
-                code: 400,
-                msg: "Date range must not exceed 92 days",
-                request_id: "req_usage_range",
-              },
-              { status: 400 },
-            ),
-          );
-        }
-        return Promise.resolve(
-          Response.json({ code: 200, msg: "success", request_id: "req_usage", data: report }),
-        );
-      }),
-      stateSecret: "0123456789abcdef0123456789abcdef",
-    },
-    "decline",
-    messages,
-  );
-  try {
-    const tools = await connection.client.listTools();
-    const tool = tools.tools.find((item) => item.name === "sparkray_usage_get");
-    assert.deepEqual(tool?.annotations, {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: true,
-    });
-    const schema = tool?.inputSchema as {
-      properties?: Record<string, unknown>;
-      additionalProperties?: boolean;
-    };
-    assert.deepEqual(Object.keys(schema.properties ?? {}).sort(), ["from", "to"]);
-    assert.equal(schema.additionalProperties, false);
-    assert.match(tool?.description ?? "", /current API key/);
-    assert.match(tool?.description ?? "", /UTC \[from,to\)/);
-    assert.match(tool?.description ?? "", /settled actual USD/);
-    assert.match(tool?.description ?? "", /not a generation prerequisite/);
-
-    for (const args of [{}, { from: "2026-08-31", to: "2026-09-07" }]) {
-      const result = await connection.client.callTool({
-        name: "sparkray_usage_get",
-        arguments: args,
-      });
-      assert.equal(result.isError, undefined);
-      assert.deepEqual(result.structuredContent, { result: report });
-      const content = result.content[0];
-      assert.ok(content?.type === "text");
-      assert.deepEqual(JSON.parse(content.text), report);
-    }
-    assert.deepEqual(paths, ["/api/v1/usage", "/api/v1/usage?from=2026-08-31&to=2026-09-07"]);
-    assert.deepEqual(
-      messages,
-      [],
-      "a read-only usage query must not trigger a spending confirmation",
-    );
-
-    for (const args of [
-      { userId: "other-user" },
-      { keyId: "other-key" },
-      { workspaceId: "other-workspace" },
-      { from: "2026-02-30" },
-      { to: "2026-09-07T00:00:00Z" },
-    ]) {
-      const rejected = await connection.client.callTool({
-        name: "sparkray_usage_get",
-        arguments: args,
-      });
-      assert.equal(rejected.isError, true);
-    }
-    assert.equal(
-      paths.length,
-      2,
-      "an identity override or an invalid date must not trigger an API request",
-    );
-
-    const rangeError = await connection.client.callTool({
-      name: "sparkray_usage_get",
-      arguments: { from: "2026-01-01", to: "2026-09-07" },
-    });
-    assert.equal(rangeError.isError, true);
-    const errorContent = rangeError.content[0];
-    assert.ok(errorContent?.type === "text");
-    assert.match(errorContent.text, /req_usage_range/);
-    assert.match(errorContent.text, /92 days/);
-    assert.equal(
-      paths.length,
-      3,
-      "the server rules on the date range; it is neither split nor widened automatically",
-    );
-  } finally {
-    await connection.close();
-  }
-});
-
-void test("MCP waiting uses SDK backoff by default and preserves an explicit fixed interval", async () => {
-  for (const intervalSeconds of [undefined, 7]) {
-    let now = 0;
-    let requests = 0;
-    const delays: number[] = [];
-    const connection = await connectMcp({
-      client: new SparkRayClient({
-        apiKey: "sk_wait_test",
-        apiBaseUrl: "http://127.0.0.1:4030/api/v1",
-        maxRetries: 0,
-        now: () => now,
-        random: () => 0,
-        sleep: (milliseconds) => {
-          delays.push(milliseconds);
-          now += milliseconds;
-          return Promise.resolve();
-        },
-        fetch: (input) => {
-          const url = new URL(
-            typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
-          );
-          assert.equal(url.pathname, "/api/v1/jobs/recordInfo");
-          assert.equal(url.searchParams.get("taskId"), "job_wait");
-          requests++;
-          return Promise.resolve(
-            Response.json({
-              code: 200,
-              msg: "success",
-              request_id: "req_wait",
-              data: {
-                taskId: "job_wait",
-                model: "example/model/edit",
-                state: requests === 7 ? "succeeded" : "running",
-                cost: "0",
-                settled: requests === 7,
-                createdAt: "2026-09-06T00:00:00Z",
-              },
-            }),
-          );
-        },
-      }),
-      stateSecret: "0123456789abcdef0123456789abcdef",
-    });
-    try {
-      // Verified through real MCP argument parsing and real SDK polling, with a virtual clock so
-      // nothing actually waits.
-      const result = await connection.client.callTool({
-        name: "sparkray_task_wait",
-        arguments: {
-          taskId: "job_wait",
-          ...(intervalSeconds === undefined ? {} : { intervalSeconds }),
-        },
-      });
-      assert.equal(result.isError, undefined);
-      assert.equal(requests, 7);
-      assert.deepEqual(
-        delays,
-        intervalSeconds === undefined
-          ? [2000, 3000, 4500, 6750, 10000, 10000]
-          : Array<number>(6).fill(7000),
-      );
-    } finally {
-      await connection.close();
-    }
-  }
-});
-
-void test("accepted billable MRTR executes once with the server-minted idempotency key", async () => {
-  let calls = 0;
-  let quoteCalls = 0;
-  let idempotencyKey = "";
-  let requestBody = "";
-  const fetchImplementation: typeof fetch = (_input, init) => {
-    if (
-      (typeof _input === "string"
-        ? _input
-        : _input instanceof URL
-          ? _input.href
-          : _input.url
-      ).endsWith("/jobs/quote")
-    ) {
-      quoteCalls += 1;
-      return Promise.resolve(
-        Response.json({
-          code: 200,
-          msg: "success",
-          request_id: "req_quote",
-          data: {
-            quoteId: "quote_mcp",
-            model: "provider/model",
-            estimatedCost: "0.20",
-            maxCharge: "0.25",
-            currency: "USD",
-            quantity: "1",
-            unit: "per_request",
-            expiresAt: "2026-09-05T12:05:00Z",
-          },
-        }),
-      );
-    }
-    calls += 1;
-    idempotencyKey = new Headers(init?.headers).get("idempotency-key") ?? "";
-    requestBody = typeof init?.body === "string" ? init.body : "";
-    return Promise.resolve(
-      Response.json({
-        code: 200,
-        msg: "success",
-        request_id: "req_mcp_create",
-        data: { taskId: "job_mcp", state: "queued", estimatedCost: "0.20" },
-      }),
-    );
-  };
-  const messages: string[] = [];
-  const connection = await connectMcp(
-    {
-      client: apiClient(fetchImplementation),
-      stateSecret: "0123456789abcdef0123456789abcdef",
-    },
-    "accept",
-    messages,
-  );
-  try {
-    await connection.client.listTools();
-    const result = await connection.client.callTool({
-      name: "sparkray_task_create",
-      arguments: {
-        model: "provider/model",
-        input: { prompt: "hello", futureField: true },
-      },
-    });
-
-    assert.equal(result.isError, undefined);
-    assert.equal(calls, 1);
-    // A direct creation takes exactly one quote; confirming recovery must neither re-quote nor
-    // insert a diagnostic request.
-    assert.equal(quoteCalls, 1);
-    assert.match(idempotencyKey, /^[0-9a-f-]{36}$/);
-    const parsedRequest = JSON.parse(requestBody) as { mature?: unknown };
-    assert.equal(parsedRequest.mature, undefined);
-    assert.equal((JSON.parse(requestBody) as { quoteId: string }).quoteId, "quote_mcp");
-    assert.equal((JSON.parse(requestBody) as { expectedCost: string }).expectedCost, "0.20");
-    assert.match(messages[0] ?? "", /maximum charge: USD 0.25/);
-    assert.equal(messages.length, 1);
-    assert.match(messages[0] ?? "", new RegExp(idempotencyKey));
-    assert.equal((messages[0] ?? "").includes("mature"), false);
-    const structured = result.structuredContent as {
-      result?: { idempotencyKey?: string; taskId?: string };
-    };
-    assert.equal(structured.result?.idempotencyKey, idempotencyKey);
-    assert.equal(structured.result?.taskId, "job_mcp");
-  } finally {
-    await connection.close();
-  }
-});
-
-void test("a confirmed retry really goes out, carrying the idempotency key and the source task", async () => {
-  // A colleague reviewing this pointed out that task_retry had only ever been exercised down the
-  // "declined" path, because there was no failed or expired task in production to retry at the time,
-  // so the success path had never run. The gap was real: the declined path proves "nothing is spent
-  // without confirmation" and says not one word about what the request after confirmation looks
-  // like.
-  //
-  // This test supplies the other half, pinning four things: that the request goes out, that it goes
-  // to /jobs/retry, that the body carries the SOURCE task id, and that the idempotency key both
-  // genuinely reaches the request headers and comes back to the caller unchanged (without which the
-  // caller has nothing to reuse on a timeout resend, and one unknown outcome becomes a second
-  // billable task).
-  const requests: Array<{ url: string; body: string; idempotencyKey: string | null }> = [];
-  const fetchImplementation: typeof fetch = (input, init) => {
-    const url = input instanceof Request ? input.url : String(input);
-    requests.push({
-      url,
-      body: typeof init?.body === "string" ? init.body : "",
-      idempotencyKey: new Headers(init?.headers).get("idempotency-key"),
-    });
-    return Promise.resolve(
-      Response.json({
-        code: 200,
-        msg: "success",
-        request_id: "req_retry",
-        data: {
-          taskId: "job_retried",
-          state: "queued",
-          estimatedCost: "0.42",
-          sourceTaskId: "job_failed",
-        },
-      }),
-    );
-  };
-
-  const connection = await connectMcp({
-    client: apiClient(fetchImplementation),
-    stateSecret: "0123456789abcdef0123456789abcdef",
-  });
-  try {
-    await connection.client.listTools();
-    const result = await connection.client.callTool({
-      name: "sparkray_task_retry",
-      arguments: { taskId: "job_failed" },
-    });
-
-    assert.equal(result.isError, undefined, "the retry still failed after confirmation");
-    assert.equal(requests.length, 1, "exactly one request should go out after confirmation");
-    const sent = requests[0];
-    assert.ok(sent?.url.endsWith("/jobs/retry"), String(sent?.url));
-    assert.match(sent?.body ?? "", /job_failed/, "the request body carries no source task id");
-    assert.ok(
-      sent?.idempotencyKey,
-      "the retry carried no Idempotency-Key - a timeout resend would become a second billable task",
-    );
-
-    const structured = result.structuredContent as {
-      result?: {
-        taskId?: string;
-        sourceTaskId?: string;
-        estimatedCost?: string;
-        idempotencyKey?: string;
-      };
-    };
-    assert.equal(structured.result?.taskId, "job_retried");
-    assert.equal(
-      structured.result?.sourceTaskId,
-      "job_failed",
-      "the new task does not point back at the one it retried",
-    );
-    assert.equal(structured.result?.estimatedCost, "0.42");
-    assert.equal(
-      structured.result?.idempotencyKey,
-      sent?.idempotencyKey,
-      "the key returned to the caller has to be the one that was sent, or a resend reuses a different one",
-    );
-  } finally {
-    await connection.close();
-  }
-});
-
-void test("declined billable MRTR never calls SparkRay", async () => {
-  let calls = 0;
-  const connection = await connectMcp(
-    {
-      client: apiClient(() => {
-        calls += 1;
-        return Promise.resolve(Response.json({ code: 500, msg: "unexpected", request_id: "req" }));
-      }),
-      stateSecret: "0123456789abcdef0123456789abcdef",
-    },
-    "decline",
-  );
-  try {
-    await connection.client.listTools();
-    const result = await connection.client.callTool({
-      name: "sparkray_task_retry",
-      arguments: { taskId: "job_failed" },
-    });
-    assert.equal(result.isError, true);
-    assert.equal(calls, 0);
-    const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-    assert.match(text, /declined/);
-    // A retry genuinely sends nothing before confirmation, so that sentence holds for it.
-    assert.match(text, /no SparkRay request was made/);
   } finally {
     await connection.close();
   }
@@ -795,409 +492,6 @@ void test("every live content-policy tier survives the output schema instead of 
   }
 });
 
-void test("declining a quoted create never creates or reserves a task", async () => {
-  const paths: string[] = [];
-  const messages: string[] = [];
-  const connection = await connectMcp(
-    {
-      client: apiClient((input) => {
-        const path =
-          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-        paths.push(path);
-        assert.ok(path.endsWith("/jobs/quote"));
-        return Promise.resolve(
-          Response.json({
-            code: 200,
-            msg: "success",
-            request_id: "req_quote",
-            data: {
-              quoteId: "quote_declined",
-              model: "family/version/task",
-              estimatedCost: "0.12",
-              maxCharge: "0.15",
-              currency: "USD",
-              quantity: "1",
-              unit: "per_request",
-              expiresAt: "2026-09-05T12:05:00Z",
-            },
-          }),
-        );
-      }),
-      stateSecret: "0123456789abcdef0123456789abcdef",
-    },
-    "decline",
-    messages,
-  );
-  try {
-    const result = await connection.client.callTool({
-      name: "sparkray_task_create",
-      arguments: { model: "family/version/task", input: { prompt: "offline" } },
-    });
-    assert.equal(result.isError, true);
-    assert.equal(paths.length, 1);
-    assert.match(messages[0] ?? "", /Estimated charge: USD 0.12; maximum charge: USD 0.15/);
-    // A quote has already gone out, so "no request was made" would be false of a creation; what to
-    // say is that no task was created and no money moved.
-    const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-    assert.match(text, /declined/);
-    assert.match(text, /no task was created/);
-    assert.match(text, /quote/);
-    assert.equal(text.includes("no SparkRay request was made"), false);
-  } finally {
-    await connection.close();
-  }
-});
-
-void test("the task listing is scoped to the current key over the protocol, keeps paging and amounts, and fetches no detail automatically", async () => {
-  const urls: URL[] = [];
-  const messages: string[] = [];
-  const page = {
-    items: [
-      {
-        taskId: "task_1",
-        model: "example/model/edit",
-        state: "succeeded",
-        cost: "0.000000001",
-        settled: true,
-        createdAt: "2026-09-01T00:00:00Z",
-        deadlineAt: "2026-09-01T00:10:00Z",
-      },
-    ],
-    hasMore: true,
-    nextCursor: "opaque+/=",
-  };
-  const connection = await connectMcp(
-    {
-      client: apiClient((input, init) => {
-        const url = new URL(
-          typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
-        );
-        urls.push(url);
-        assert.equal(init?.method, "GET");
-        assert.equal(url.pathname, "/api/v1/jobs");
-        assert.equal(init?.body, undefined);
-        assert.equal(new Headers(init?.headers).get("authorization"), "Bearer sk_mcp_secret");
-        return Promise.resolve(
-          Response.json({ code: 200, msg: "success", request_id: "req_tasks", data: page }),
-        );
-      }),
-      stateSecret: "0123456789abcdef0123456789abcdef",
-    },
-    "decline",
-    messages,
-  );
-  try {
-    const tool = (await connection.client.listTools()).tools.find(
-      (item) => item.name === "sparkray_tasks_list",
-    );
-    assert.deepEqual(tool?.annotations, {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: true,
-    });
-    const schema = tool?.inputSchema as {
-      properties?: Record<string, unknown>;
-      additionalProperties?: boolean;
-    };
-    assert.deepEqual(Object.keys(schema.properties ?? {}).sort(), [
-      "cursor",
-      "from",
-      "limit",
-      "model",
-      "state",
-      "to",
-    ]);
-    assert.equal(schema.additionalProperties, false);
-    const args = {
-      from: "2026-09-01",
-      to: "2026-09-07",
-      state: "succeeded",
-      model: "example/model/edit",
-      limit: 20,
-      cursor: page.nextCursor,
-    };
-    for (const arguments_ of [{}, args]) {
-      const result = await connection.client.callTool({
-        name: "sparkray_tasks_list",
-        arguments: arguments_,
-      });
-      assert.equal(result.isError, undefined);
-      assert.deepEqual(result.structuredContent, { result: page });
-      const content = result.content[0];
-      assert.ok(content?.type === "text");
-      assert.deepEqual(JSON.parse(content.text), page);
-    }
-    assert.equal(urls.length, 2);
-    assert.equal(urls[0]?.search, "");
-    assert.deepEqual(Object.fromEntries(urls[1]!.searchParams), { ...args, limit: "20" });
-    assert.deepEqual(messages, []);
-    for (const arguments_ of [
-      { userId: "other" },
-      { apiKeyId: "other" },
-      { workspaceId: "other" },
-      { limit: 101 },
-      { state: "unknown" },
-      { from: "2026-02-30" },
-      { to: "2026-09-07T00:00:00Z" },
-    ]) {
-      const result = await connection.client.callTool({
-        name: "sparkray_tasks_list",
-        arguments: arguments_,
-      });
-      assert.equal(result.isError, true);
-    }
-    assert.equal(
-      urls.length,
-      2,
-      "invalid arguments must not reach the API, and neither paging nor result reading happens automatically",
-    );
-  } finally {
-    await connection.close();
-  }
-});
-
-void test("the purge tool is marked destructiveHint, sends nothing before confirmation, and returns no ticket or URL", async () => {
-  const messages: string[] = [];
-  const paths: string[] = [];
-  /* The server answers with a response carrying extras: a signed URL, an output key and some raw
-     upstream text. The tool has to project through an allow-list and keep four fields - writing a
-     thread back to the content into the model's context at the moment of destruction means the
-     purge deleted the object in the bucket and not the copy in the conversation. */
-  const fetchImplementation: typeof fetch = (input) => {
-    paths.push(new URL(String(input instanceof Request ? input.url : input)).pathname);
-    return Promise.resolve(
-      Response.json({
-        code: 200,
-        msg: "success",
-        request_id: "req_purge",
-        data: {
-          taskId: "job_purge",
-          contentState: "purged",
-          purgedAt: "2026-09-13T10:00:00Z",
-          contentRemovedBy: "user",
-          billingRetained: true,
-          downloadUrl: "https://example.r2.cloudflarestorage.com/out.png?X-Amz-Signature=deadbeef",
-          outputKey: "results/2026/09/13/job_purge/out.png",
-          upstreamMessage: "provider said ok",
-        },
-      }),
-    );
-  };
-
-  const declined = await connectMcp(
-    { client: apiClient(fetchImplementation), stateSecret: "0123456789abcdef0123456789abcdef" },
-    "decline",
-    messages,
-  );
-  try {
-    const tools = await declined.client.listTools();
-    const tool = tools.tools.find((item) => item.name === "sparkray_task_purge");
-    assert.deepEqual(tool?.annotations, {
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: true,
-      openWorldHint: true,
-    });
-    assert.match(tool?.description ?? "", /cannot be undone/);
-    assert.match(tool?.description ?? "", /not the record of what it cost/);
-    assert.match(tool?.description ?? "", /never refunds/);
-    // The public contract has no cancellation endpoint: the description must not send the model
-    // looking for an action that does not exist.
-    assert.equal(/cancell?ed first/i.test(tool?.description ?? ""), false);
-    assert.match(tool?.description ?? "", /no cancellation API/);
-    assert.match(tool?.description ?? "", /wait until it finishes/);
-
-    const refused = await declined.client.callTool({
-      name: "sparkray_task_purge",
-      arguments: { taskId: "job_purge" },
-    });
-    assert.equal(refused.isError, true);
-    assert.deepEqual(paths, [], "when the user declines, no request goes out at all");
-    assert.match(
-      refused.content[0]?.type === "text" ? refused.content[0].text : "",
-      /nothing was destroyed/,
-    );
-    assert.equal(messages.length, 1);
-    assert.match(messages[0] ?? "", /not reversible/);
-    assert.match(messages[0] ?? "", /billing records are kept/i);
-  } finally {
-    await declined.close();
-  }
-
-  const accepted = await connectMcp({
-    client: apiClient(fetchImplementation),
-    stateSecret: "0123456789abcdef0123456789abcdef",
-  });
-  try {
-    const result = await accepted.client.callTool({
-      name: "sparkray_task_purge",
-      arguments: { taskId: "job_purge" },
-    });
-    assert.equal(result.isError, undefined);
-    assert.deepEqual(paths, ["/api/v1/jobs/purge"]);
-    assert.deepEqual(result.structuredContent, {
-      result: {
-        taskId: "job_purge",
-        contentState: "purged",
-        purgedAt: "2026-09-13T10:00:00Z",
-        contentRemovedBy: "user",
-        billingRetained: true,
-      },
-    });
-    const content = result.content[0];
-    assert.ok(content?.type === "text");
-    for (const leak of [
-      "downloadUrl",
-      "X-Amz-Signature",
-      "cloudflarestorage",
-      "outputKey",
-      "https://",
-      "upstreamMessage",
-    ]) {
-      assert.equal(content.text.includes(leak), false, `destruction result must not carry ${leak}`);
-      assert.equal(JSON.stringify(result.structuredContent).includes(leak), false);
-    }
-  } finally {
-    await accepted.close();
-  }
-});
-
-void test("the create tool accepts retentionSeconds and turns it into a header; the quote tool does not accept it", async () => {
-  let retentionHeader: string | null = null;
-  const fetchImplementation: typeof fetch = (input, init) => {
-    const url = new URL(String(input instanceof Request ? input.url : input));
-    if (url.pathname.endsWith("/jobs/quote")) {
-      return Promise.resolve(
-        Response.json({
-          code: 200,
-          msg: "success",
-          request_id: "req_quote",
-          data: {
-            quoteId: "quote_retention",
-            model: "provider/model",
-            estimatedCost: "0.10",
-            maxCharge: "0.10",
-            currency: "USD",
-            quantity: "1",
-            unit: "per_request",
-            expiresAt: "2026-09-13T12:05:00Z",
-          },
-        }),
-      );
-    }
-    retentionHeader = new Headers(init?.headers).get("x-sparkray-retention");
-    return Promise.resolve(
-      Response.json({
-        code: 200,
-        msg: "success",
-        request_id: "req_create",
-        data: { taskId: "job_retention", state: "queued", estimatedCost: "0.10" },
-      }),
-    );
-  };
-
-  const connection = await connectMcp({
-    client: apiClient(fetchImplementation),
-    stateSecret: "0123456789abcdef0123456789abcdef",
-  });
-  try {
-    const tools = await connection.client.listTools();
-    const create = tools.tools.find((item) => item.name === "sparkray_task_create");
-    const quote = tools.tools.find((item) => item.name === "sparkray_task_quote");
-    const createProperties = Object.keys(
-      (create?.inputSchema as { properties?: Record<string, unknown> }).properties ?? {},
-    );
-    const quoteProperties = Object.keys(
-      (quote?.inputSchema as { properties?: Record<string, unknown> }).properties ?? {},
-    );
-    assert.ok(createProperties.includes("retentionSeconds"));
-    // A quote is not a generation, so retention means nothing to it; accepting it would only stuff
-    // the value into the quote request body.
-    assert.equal(quoteProperties.includes("retentionSeconds"), false);
-
-    const result = await connection.client.callTool({
-      name: "sparkray_task_create",
-      arguments: { model: "provider/model", input: { prompt: "x" }, retentionSeconds: 3600 },
-    });
-    assert.equal(result.isError, undefined);
-    assert.equal(retentionHeader, "3600");
-  } finally {
-    await connection.close();
-  }
-});
-
-void test("with a client that does not support elicitation, creating a task takes only the free quote, creates nothing, and says so in advance in the description", async () => {
-  let quoteCalls = 0;
-  let createCalls = 0;
-  const handler = createMcpHandler(
-    createSparkRayMcpFactory({
-      client: apiClient((input) => {
-        const url =
-          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-        if (url.endsWith("/jobs/quote")) {
-          quoteCalls += 1;
-          return Promise.resolve(
-            Response.json({
-              code: 200,
-              msg: "success",
-              request_id: "req_quote",
-              data: {
-                quoteId: "quote_no_elicitation",
-                model: "provider/model",
-                estimatedCost: "0.10",
-                maxCharge: "0.10",
-                currency: "USD",
-                quantity: "1",
-                unit: "per_request",
-                expiresAt: "2026-09-17T12:05:00Z",
-              },
-            }),
-          );
-        }
-        createCalls += 1;
-        return Promise.resolve(Response.json({ code: 500, msg: "unexpected", request_id: "req" }));
-      }),
-      stateSecret: "0123456789abcdef0123456789abcdef",
-    }),
-    { legacy: "stateless", responseMode: "auto" },
-  );
-  // No elicitation capability is declared, so the confirmation round never reaches the user.
-  const client = new Client(
-    { name: "sparkray-devkit-no-elicitation", version: "1.0.0" },
-    { versionNegotiation: { mode: { pin: "2026-07-28" } } },
-  );
-  await client.connect(
-    new StreamableHTTPClientTransport(new URL("http://sparkray-mcp.test/mcp"), {
-      fetch: (url, init) => handler.fetch(new Request(url, init)),
-    }),
-  );
-  try {
-    const tools = await client.listTools();
-    const createTool = tools.tools.find((tool) => tool.name === "sparkray_task_create");
-    assert.match(createTool?.description ?? "", /form elicitation/);
-    assert.match(createTool?.description ?? "", /no task is created or charged/);
-
-    let succeeded = false;
-    try {
-      const result = await client.callTool({
-        name: "sparkray_task_create",
-        arguments: { model: "provider/model", input: { prompt: "x" } },
-      });
-      succeeded = result.isError !== true;
-    } catch {
-      // An error straight from the protocol layer (-32021) counts as a failure too; all that
-      // matters here is that no task was created.
-    }
-    assert.equal(succeeded, false);
-    assert.equal(quoteCalls, 1, "exactly one free quote is taken before confirmation");
-    assert.equal(createCalls, 0, "no task may be created without confirmation");
-  } finally {
-    await client.close();
-    await handler.close();
-  }
-});
-
 void test("every live price unit survives the output schema instead of failing the call", async () => {
   // The same failure as the policy tiers above, one field over: `pricing[].unit` was pinned to four
   // values, and the service added `per_1k_characters` for speech models billed by the character.
@@ -1284,28 +578,586 @@ void test("every live price unit survives the output schema instead of failing t
   }
 });
 
-void test("task results that are text, transcripts or layers are described where the agent reads them", async () => {
-  // Speech-to-text answers in output.text with no assets at all, and layer decomposition returns
-  // one asset per layer. The README said so, but an agent reads the tool
-  // description, and one that only knew about output.assets[].url reported finished transcriptions
-  // as having produced nothing.
-  const connection = await connectMcp({
-    client: apiClient(() => Promise.reject(new Error("API must not be called"))),
-    stateSecret: "0123456789abcdef0123456789abcdef",
-  });
+void test("discovery lists exactly the contract tools with honest annotations", async () => {
+  const { client } = stubApi({});
+  const connection = await connectMcp({ client, stateSecret: STATE_SECRET });
   try {
-    const tools = (await connection.client.listTools()).tools;
-    for (const name of ["sparkray_task_get", "sparkray_task_wait"]) {
-      const description = tools.find((tool) => tool.name === name)?.description ?? "";
-      assert.match(description, /output\.text/, `${name} does not mention output.text`);
-      assert.match(description, /transcript/, `${name} does not mention transcripts`);
+    const { tools } = await connection.client.listTools();
+    assert.deepEqual(tools.map((tool) => tool.name).sort(), [...SPARKRAY_MCP_TOOLS].sort());
+    assert.equal(tools.length, 19);
+    const readOnly = [
+      "sparkray_service_status",
+      "sparkray_docs_search",
+      "sparkray_models_list",
+      "sparkray_model_get",
+      "sparkray_balance_get",
+      "sparkray_usage_get",
+      "sparkray_tasks_list",
+      "sparkray_task_get",
+      "sparkray_task_wait",
+      "sparkray_download_url_create",
+      "sparkray_task_quote",
+      "sparkray_assets_list",
+    ];
+    for (const tool of tools) {
+      const hints = tool.annotations ?? {};
+      assert.equal(hints.readOnlyHint, readOnly.includes(tool.name), `${tool.name} readOnlyHint`);
+      const destructive = tool.name === "sparkray_task_purge" || tool.name === "sparkray_asset_delete";
+      assert.equal(hints.destructiveHint, destructive, `${tool.name} destructiveHint`);
+      assert.equal(typeof hints.idempotentHint, "boolean", `${tool.name} idempotentHint`);
+      assert.equal(typeof hints.openWorldHint, "boolean", `${tool.name} openWorldHint`);
     }
-    const listing = tools.find((tool) => tool.name === "sparkray_tasks_list");
-    assert.match(
-      JSON.stringify(listing?.outputSchema ?? {}),
-      /requestId/,
-      "the task listing schema should carry the contract's requestId",
+    for (const paid of ["sparkray_task_create", "sparkray_task_retry"]) {
+      const tool = tools.find((candidate) => candidate.name === paid)!;
+      assert.equal(tool.annotations?.idempotentHint, false, `${paid} repeats create new tasks`);
+      const properties = Object.keys((tool.inputSchema as { properties: object }).properties);
+      assert.ok(properties.includes("maxCostUsd"), `${paid} takes maxCostUsd`);
+      assert.ok(properties.includes("idempotencyKey"), `${paid} takes idempotencyKey`);
+      assert.match(tool.description ?? "", /maxCostUsd/);
+    }
+    const create = tools.find((tool) => tool.name === "sparkray_task_create")!;
+    assert.deepEqual(
+      Object.keys((create.inputSchema as { properties: object }).properties).sort(),
+      ["idempotencyKey", "input", "maxCostUsd", "model", "webhookUrl"],
     );
+    const purge = tools.find((tool) => tool.name === "sparkray_task_purge")!;
+    assert.match(purge.description ?? "", /cannot be undone/);
+    assert.match(purge.description ?? "", /NOT cancel/);
+    const everything = JSON.stringify(tools);
+    for (const stale of ["quoteId", "maxCharge", "retentionSeconds", "sparkray_character", "assets_usage", "entityId", "credits", "locked price is"]) {
+      assert.equal(everything.includes(stale), false, `no tool mentions ${stale}`);
+    }
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("quote is free, reads the real fields and reports the worst case", async () => {
+  const { client, seen } = stubApi({
+    "POST /api/v1/jobs/quote": quote({ amountUsd: "0.050000000", maxAmountUsd: "0.080000000" }),
+  });
+  const connection = await connectMcp({ client, stateSecret: STATE_SECRET });
+  try {
+    const result = await connection.client.callTool({
+      name: "sparkray_task_quote",
+      arguments: { model: MODEL, input: { prompt: "a lighthouse" } },
+    });
+    assert.equal(result.isError, undefined);
+    const body = structured(result);
+    assert.equal(body.priceKind, "quote");
+    assert.equal(body.amountUsd, "0.050000000");
+    assert.equal(body.worstCaseUsd, "0.080000000");
+    assert.deepEqual(seen.map((request) => `${request.method} ${request.path}`), ["POST /api/v1/jobs/quote"]);
+    assert.deepEqual(seen[0]!.body, { model: MODEL, input: { prompt: "a lighthouse" } });
+  } finally {
+    await connection.close();
+  }
+});
+
+for (const [label, fields] of [
+  ["a missing amount", { amountUsd: undefined, amount: undefined }],
+  ["a zero amount", { amountUsd: "0", amount: "0" }],
+  ["a malformed amount", { amountUsd: "1e-3", amount: "1e-3" }],
+  ["a negative amount", { amountUsd: "-0.05", amount: "-0.05" }],
+] as const) {
+  void test(`a quote with ${label} is unusable: the quote tool errors and create never spends`, async () => {
+    const tasks = createRoute();
+    const { client, seen } = stubApi({
+      "POST /api/v1/jobs/quote": quote(fields as Record<string, unknown>),
+      "POST /v1/tasks": tasks.route,
+    });
+    const messages: string[] = [];
+    const connection = await connectMcp({ client, stateSecret: STATE_SECRET }, "accept", messages);
+    try {
+      const quoted = await connection.client.callTool({
+        name: "sparkray_task_quote",
+        arguments: { model: MODEL, input: {} },
+      });
+      assert.equal(quoted.isError, true);
+      assert.equal(errorText(quoted).type, "SparkRayQuoteUnusableError");
+      const created = await connection.client.callTool({
+        name: "sparkray_task_create",
+        arguments: { model: MODEL, input: {}, maxCostUsd: "10" },
+      });
+      assert.equal(created.isError, true);
+      assert.match(String(errorText(created).action), /nothing was created/);
+      assert.deepEqual(messages, [], "the user is never asked to approve an unknown price");
+      assert.deepEqual(paidPaths(seen), []);
+    } finally {
+      await connection.close();
+    }
+  });
+}
+
+void test("create with confirmation: the user sees the USD amount, and accepting sends exactly the quoted expectedCost once", async () => {
+  const tasks = createRoute();
+  const { client, seen } = stubApi({
+    "POST /api/v1/jobs/quote": quote({ amountUsd: "0.120000000", amount: "0.120000000" }),
+    "POST /v1/tasks": tasks.route,
+  });
+  const messages: string[] = [];
+  const connection = await connectMcp({ client, stateSecret: STATE_SECRET }, "accept", messages);
+  try {
+    const result = await connection.client.callTool({
+      name: "sparkray_task_create",
+      arguments: { model: MODEL, input: { prompt: "x" } },
+    });
+    assert.equal(result.isError, undefined, JSON.stringify(result.content));
+    assert.equal(messages.length, 1);
+    assert.match(messages[0]!, /USD 0\.120000000/);
+    assert.match(messages[0]!, /not a locked price/);
+    const creates = seen.filter((request) => request.path === "/v1/tasks");
+    assert.equal(creates.length, 1);
+    assert.equal(creates[0]!.body?.expectedCost, "0.120000000");
+    const key = creates[0]!.headers.get("idempotency-key");
+    assert.ok(key);
+    const body = structured(result);
+    assert.equal(body.taskId, "sr_1");
+    assert.equal(body.idempotencyKey, key, "the key actually sent is echoed");
+    assert.equal(body.costStatus, "reservation");
+    assert.equal(body.confirmedBy, "user_confirmation");
+    assert.equal(body.quotedAmountUsd, "0.120000000");
+    assert.equal(seen.filter((request) => request.path === "/api/v1/jobs/quote").length, 1);
+  } finally {
+    await connection.close();
+  }
+});
+
+for (const answer of ["decline", "cancel", "accept-unchecked"] as const) {
+  void test(`create with confirmation: ${answer} creates nothing and reserves nothing`, async () => {
+    const tasks = createRoute();
+    const { client, seen } = stubApi({
+      "POST /api/v1/jobs/quote": quote(),
+      "POST /v1/tasks": tasks.route,
+    });
+    const connection = await connectMcp({ client, stateSecret: STATE_SECRET }, answer);
+    try {
+      const result = await connection.client.callTool({
+        name: "sparkray_task_create",
+        arguments: { model: MODEL, input: { prompt: "x" } },
+      });
+      assert.equal(result.isError, true);
+      assert.match(String(errorText(result).error), /declined; no task was created/);
+      assert.deepEqual(paidPaths(seen), []);
+      assert.equal(tasks.created(), 0);
+    } finally {
+      await connection.close();
+    }
+  });
+}
+
+void test("create on a client without confirmations and without maxCostUsd sends nothing at all and explains the two-step flow", async () => {
+  const tasks = createRoute();
+  const { client, seen } = stubApi({ "POST /api/v1/jobs/quote": quote(), "POST /v1/tasks": tasks.route });
+  const connection = await connectMcp({ client, stateSecret: STATE_SECRET }, "none");
+  try {
+    const result = await connection.client.callTool({
+      name: "sparkray_task_create",
+      arguments: { model: MODEL, input: { prompt: "x" } },
+    });
+    assert.equal(result.isError, true);
+    const text = String(errorText(result).error);
+    assert.match(text, /cannot show a spend confirmation/);
+    assert.match(text, /sparkray_task_quote/);
+    assert.match(text, /maxCostUsd/);
+    assert.deepEqual(seen, [], "no request of any kind");
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("create on a client without confirmations uses the approved maxCostUsd: fresh quote, then exactly one guarded create", async () => {
+  const tasks = createRoute();
+  const { client, seen } = stubApi({
+    "POST /api/v1/jobs/quote": quote({ amountUsd: "0.050000000", maxAmountUsd: "0.070000000" }),
+    "POST /v1/tasks": tasks.route,
+  });
+  const connection = await connectMcp({ client, stateSecret: STATE_SECRET }, "none");
+  try {
+    const result = await connection.client.callTool({
+      name: "sparkray_task_create",
+      arguments: { model: MODEL, input: { prompt: "x" }, maxCostUsd: "0.07" },
+    });
+    assert.equal(result.isError, undefined, JSON.stringify(result.content));
+    const body = structured(result);
+    assert.equal(body.confirmedBy, "max_cost_usd");
+    assert.equal(body.worstCaseUsd, "0.070000000");
+    assert.equal(body.maxCostUsd, "0.070000000");
+    assert.deepEqual(
+      seen.map((request) => `${request.method} ${request.path}`),
+      ["POST /api/v1/jobs/quote", "POST /v1/tasks"],
+    );
+    assert.equal(seen[1]!.body?.expectedCost, "0.050000000");
+  } finally {
+    await connection.close();
+  }
+});
+
+for (const answer of ["none", "accept"] as const) {
+  void test(`create over budget (${answer === "none" ? "no confirmation support" : "confirmation support"}) is refused before anything is created or shown`, async () => {
+    const tasks = createRoute();
+    const { client, seen } = stubApi({
+      "POST /api/v1/jobs/quote": quote({ amountUsd: "0.050000000", maxAmountUsd: "0.300000000" }),
+      "POST /v1/tasks": tasks.route,
+    });
+    const messages: string[] = [];
+    const connection = await connectMcp({ client, stateSecret: STATE_SECRET }, answer, messages);
+    try {
+      const result = await connection.client.callTool({
+        name: "sparkray_task_create",
+        arguments: { model: MODEL, input: {}, maxCostUsd: "0.10" },
+      });
+      assert.equal(result.isError, true);
+      const details = errorText(result);
+      assert.equal(details.type, "SparkRayBudgetExceededError");
+      assert.equal(details.worstCaseUsd, "0.300000000");
+      assert.deepEqual(messages, []);
+      assert.deepEqual(paidPaths(seen), []);
+    } finally {
+      await connection.close();
+    }
+  });
+}
+
+for (const bad of ["0", "-1", "abc", "1e3"]) {
+  void test(`an invalid maxCostUsd (${bad}) is refused before any request`, async () => {
+    const { client, seen } = stubApi({ "POST /api/v1/jobs/quote": quote() });
+    const connection = await connectMcp({ client, stateSecret: STATE_SECRET }, "none");
+    try {
+      let refused = false;
+      try {
+        const result = await connection.client.callTool({
+          name: "sparkray_task_create",
+          arguments: { model: MODEL, input: {}, maxCostUsd: bad },
+        });
+        refused = result.isError === true;
+      } catch {
+        refused = true; // schema validation error from the protocol layer
+      }
+      assert.equal(refused, true);
+      assert.deepEqual(seen, []);
+    } finally {
+      await connection.close();
+    }
+  });
+}
+
+void test("pricing unavailable (503 on quote) blocks the spend on both paths", async () => {
+  const tasks = createRoute();
+  const { client, seen } = stubApi({
+    "POST /api/v1/jobs/quote": () => jobError(503, 503, "pricing is temporarily unavailable; please retry shortly"),
+    "POST /v1/tasks": tasks.route,
+  });
+  for (const answer of ["accept", "none"] as const) {
+    const connection = await connectMcp({ client, stateSecret: STATE_SECRET }, answer);
+    try {
+      const result = await connection.client.callTool({
+        name: "sparkray_task_create",
+        arguments: { model: MODEL, input: {}, maxCostUsd: "1" },
+      });
+      assert.equal(result.isError, true);
+      const details = errorText(result);
+      assert.equal(details.type, "SparkRayPricingUnavailableError");
+      assert.equal(details.requestId, "req_err");
+      assert.match(String(details.action), /nothing was created/);
+    } finally {
+      await connection.close();
+    }
+  }
+  assert.deepEqual(paidPaths(seen), []);
+});
+
+void test("a price change (409) after the quote is reported and never resubmitted", async () => {
+  let creates = 0;
+  const { client } = stubApi({
+    "POST /api/v1/jobs/quote": quote(),
+    "POST /v1/tasks": () => {
+      creates += 1;
+      return unifiedError(409, "api_error", "task_creation_failed", "review the updated price");
+    },
+  });
+  for (const answer of ["accept", "none"] as const) {
+    const connection = await connectMcp({ client, stateSecret: STATE_SECRET }, answer);
+    try {
+      const result = await connection.client.callTool({
+        name: "sparkray_task_create",
+        arguments: { model: MODEL, input: {}, maxCostUsd: "1", idempotencyKey: `idem-price-${answer}` },
+      });
+      assert.equal(result.isError, true);
+      const details = errorText(result);
+      assert.equal(details.type, "SparkRayPriceChangedError");
+      assert.equal(details.status, 409);
+      assert.equal(details.idempotencyKey, `idem-price-${answer}`);
+      assert.match(String(details.action), /never resubmit/);
+    } finally {
+      await connection.close();
+    }
+  }
+  assert.equal(creates, 2, "one attempt per call, no automatic resubmission");
+});
+
+void test("calling create twice with the same idempotencyKey reaches the same task: one task, no double charge", async () => {
+  const tasks = createRoute();
+  const { client, seen } = stubApi({ "POST /api/v1/jobs/quote": quote(), "POST /v1/tasks": tasks.route });
+  const connection = await connectMcp({ client, stateSecret: STATE_SECRET }, "none");
+  try {
+    const call = () =>
+      connection.client.callTool({
+        name: "sparkray_task_create",
+        arguments: { model: MODEL, input: { prompt: "x" }, maxCostUsd: "1", idempotencyKey: "idem-dup-1" },
+      });
+    const first = structured(await call());
+    const second = structured(await call());
+    assert.equal(first.taskId, second.taskId);
+    assert.equal(first.idempotencyKey, "idem-dup-1");
+    assert.equal(tasks.created(), 1);
+    const keys = seen
+      .filter((request) => request.path === "/v1/tasks")
+      .map((request) => request.headers.get("idempotency-key"));
+    assert.deepEqual(keys, ["idem-dup-1", "idem-dup-1"]);
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("a transport failure on create returns the key to replay with", async () => {
+  const { client } = stubApi({
+    "POST /api/v1/jobs/quote": quote(),
+    "POST /v1/tasks": () => Promise.reject(new TypeError("fetch failed")),
+  });
+  const connection = await connectMcp({ client, stateSecret: STATE_SECRET }, "none");
+  try {
+    const result = await connection.client.callTool({
+      name: "sparkray_task_create",
+      arguments: { model: MODEL, input: {}, maxCostUsd: "1" },
+    });
+    assert.equal(result.isError, true);
+    const details = errorText(result);
+    assert.equal(typeof details.idempotencyKey, "string");
+    assert.match(String(details.action), /same idempotencyKey/);
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("retry is guarded: source read, free quote, confirmation, then one retry with expectedCost", async () => {
+  const { client, seen } = stubApi({
+    "GET /v1/tasks/sr_src": () => Response.json(taskRecord({ taskId: "sr_src", state: "failed", input: { prompt: "x" } })),
+    "POST /api/v1/jobs/quote": quote({ amountUsd: "0.040000000" }),
+    "POST /api/v1/jobs/retry": (request) =>
+      envelope({ taskId: "sr_new", sourceTaskId: "sr_src", state: "queued", estimatedCost: String(request.body?.expectedCost) }),
+  });
+  const messages: string[] = [];
+  const connection = await connectMcp({ client, stateSecret: STATE_SECRET }, "accept", messages);
+  try {
+    const result = await connection.client.callTool({
+      name: "sparkray_task_retry",
+      arguments: { taskId: "sr_src" },
+    });
+    assert.equal(result.isError, undefined, JSON.stringify(result.content));
+    assert.match(messages[0]!, /USD 0\.040000000/);
+    const retries = seen.filter((request) => request.path === "/api/v1/jobs/retry");
+    assert.equal(retries.length, 1);
+    assert.deepEqual(retries[0]!.body, { taskId: "sr_src", expectedCost: "0.040000000" });
+    assert.ok(retries[0]!.headers.get("idempotency-key"));
+    const body = structured(result);
+    assert.equal(body.taskId, "sr_new");
+    assert.equal(body.sourceTaskId, "sr_src");
+    assert.equal(body.costStatus, "reservation");
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("retry without confirmation support needs maxCostUsd, and refuses when the request is no longer retained", async () => {
+  const { client, seen } = stubApi({
+    "GET /v1/tasks/sr_src": () => Response.json(taskRecord({ taskId: "sr_src", state: "failed" })),
+    "POST /api/v1/jobs/quote": quote(),
+  });
+  const connection = await connectMcp({ client, stateSecret: STATE_SECRET }, "none");
+  try {
+    const noCeiling = await connection.client.callTool({ name: "sparkray_task_retry", arguments: { taskId: "sr_src" } });
+    assert.equal(noCeiling.isError, true);
+    assert.deepEqual(seen, []);
+    const notRetained = await connection.client.callTool({
+      name: "sparkray_task_retry",
+      arguments: { taskId: "sr_src", maxCostUsd: "1" },
+    });
+    assert.equal(notRetained.isError, true);
+    assert.match(String(errorText(notRetained).error), /no longer retained/);
+    assert.deepEqual((seen as SeenRequest[]).map((request) => request.path), ["/v1/tasks/sr_src"]);
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("retry declined sends no retry", async () => {
+  const { client, seen } = stubApi({
+    "GET /v1/tasks/sr_src": () => Response.json(taskRecord({ taskId: "sr_src", state: "failed", input: { prompt: "x" } })),
+    "POST /api/v1/jobs/quote": quote(),
+  });
+  const connection = await connectMcp({ client, stateSecret: STATE_SECRET }, "decline");
+  try {
+    const result = await connection.client.callTool({ name: "sparkray_task_retry", arguments: { taskId: "sr_src" } });
+    assert.equal(result.isError, true);
+    assert.deepEqual(paidPaths(seen), []);
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("task_get labels reservation versus final charge and reports review_pending as keep polling", async () => {
+  const { client } = stubApi({
+    "GET /v1/tasks/sr_pending": () =>
+      Response.json(taskRecord({ taskId: "sr_pending", state: "queued", settled: false, errorCode: "review_pending" })),
+    "GET /v1/tasks/sr_done": () =>
+      Response.json(taskRecord({ taskId: "sr_done", output: { images: [{ key: "out/1.png", url: "https://files.example/1.png" }] } })),
+  });
+  const connection = await connectMcp({ client, stateSecret: STATE_SECRET });
+  try {
+    const pending = structured(await connection.client.callTool({ name: "sparkray_task_get", arguments: { taskId: "sr_pending" } }));
+    assert.equal(pending.reviewPending, true);
+    assert.equal(pending.costStatus, "reservation");
+    assert.match(String(pending.note), /do not resubmit/);
+    const done = structured(await connection.client.callTool({ name: "sparkray_task_get", arguments: { taskId: "sr_done" } }));
+    assert.equal(done.costStatus, "final_charge");
+    assert.equal(done.terminal, true);
+    assert.deepEqual(done.outputFiles, [{ key: "out/1.png", url: "https://files.example/1.png" }]);
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("a wait timeout returns the task ID and says to resume, not to create again", async () => {
+  const { client } = stubApi({
+    "GET /v1/tasks/sr_slow": () => Response.json(taskRecord({ taskId: "sr_slow", state: "running", settled: false })),
+  });
+  const connection = await connectMcp({ client, stateSecret: STATE_SECRET });
+  try {
+    const result = await connection.client.callTool({
+      name: "sparkray_task_wait",
+      arguments: { taskId: "sr_slow", intervalSeconds: 1, timeoutSeconds: 1 },
+    });
+    assert.equal(result.isError, true);
+    const details = errorText(result);
+    assert.equal(details.taskId, "sr_slow");
+    assert.equal(details.taskStillExists, true);
+    assert.match(String(details.action), /never create the task again/);
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("tasks_list reads the unified list with cursor and filters", async () => {
+  const { client, seen } = stubApi({
+    "GET /v1/tasks": () =>
+      Response.json({ object: "list", data: [taskRecord({ settled: false })], has_more: true, next_cursor: "cur_2" }),
+  });
+  const connection = await connectMcp({ client, stateSecret: STATE_SECRET });
+  try {
+    const page = structured<{ items: Array<Record<string, unknown>>; hasMore: boolean; nextCursor: string }>(
+      await connection.client.callTool({
+        name: "sparkray_tasks_list",
+        arguments: { state: ["queued", "running"], limit: 10, cursor: "cur_1" },
+      }),
+    );
+    assert.equal(page.hasMore, true);
+    assert.equal(page.nextCursor, "cur_2");
+    assert.equal(page.items[0]!.costStatus, "reservation");
+    const query = new URLSearchParams(seen[0]!.search);
+    assert.equal(query.get("cursor"), "cur_1");
+    assert.equal(query.get("limit"), "10");
+    assert.equal(query.get("state"), "queued,running");
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("balance and usage reach the agent with their USD fields", async () => {
+  const { client } = stubApi({
+    "GET /api/v1/chat/credit": () => envelope({ balance: "12.500000000", available: "12.500000000", held: "0.050000000", currency: "USD" }),
+    "GET /api/v1/usage": () =>
+      envelope({
+        from: "2026-11-12",
+        to: "2026-12-12",
+        timeZone: "UTC",
+        totalCalls: 3,
+        totalSpend: "0.150000000",
+        pendingCalls: 1,
+        heldUsd: "0.050000000",
+        days: [],
+        models: [],
+        origins: [],
+        keys: [],
+      }),
+  });
+  const connection = await connectMcp({ client, stateSecret: STATE_SECRET });
+  try {
+    const balance = await connection.client.callTool({ name: "sparkray_balance_get", arguments: {} });
+    assert.equal(balance.isError, undefined, JSON.stringify(balance.content));
+    assert.equal(structured(balance).available, "12.500000000");
+    const usage = await connection.client.callTool({ name: "sparkray_usage_get", arguments: { from: "2026-11-12" } });
+    assert.equal(usage.isError, undefined, JSON.stringify(usage.content));
+    assert.equal(structured(usage).heldUsd, "0.050000000");
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("a missing permission is reported as a permission problem with the request ID, never as a balance problem", async () => {
+  const { client } = stubApi({
+    "GET /api/v1/chat/credit": () => jobError(403, 403, "forbidden"),
+  });
+  const connection = await connectMcp({ client, stateSecret: STATE_SECRET });
+  try {
+    const result = await connection.client.callTool({ name: "sparkray_balance_get", arguments: {} });
+    assert.equal(result.isError, true);
+    const details = errorText(result);
+    assert.equal(details.status, 403);
+    assert.equal(details.requestId, "req_err");
+    assert.match(String(details.action), /topping up does not help/i);
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("purge: declined or unsupported sends nothing; accepted deletes content and returns only the allow-listed fields", async () => {
+  const route: Route = () =>
+    Response.json({
+      taskId: "sr_1",
+      contentState: "purged",
+      contentRemovedBy: "user",
+      purgedAt: "2026-12-12T01:00:00Z",
+      billingRetained: true,
+      mediaDeletionPending: false,
+      url: "https://files.example/should-not-leak",
+    });
+  for (const answer of ["decline", "cancel", "none"] as const) {
+    const { client, seen } = stubApi({ "DELETE /v1/tasks/sr_1/content": route });
+    const connection = await connectMcp({ client, stateSecret: STATE_SECRET }, answer);
+    try {
+      const result = await connection.client.callTool({ name: "sparkray_task_purge", arguments: { taskId: "sr_1" } });
+      assert.equal(result.isError, true, answer);
+      assert.deepEqual(seen, [], `${answer}: no request at all`);
+    } finally {
+      await connection.close();
+    }
+  }
+  const { client, seen } = stubApi({ "DELETE /v1/tasks/sr_1/content": route });
+  const messages: string[] = [];
+  const connection = await connectMcp({ client, stateSecret: STATE_SECRET }, "accept", messages);
+  try {
+    const result = await connection.client.callTool({ name: "sparkray_task_purge", arguments: { taskId: "sr_1" } });
+    assert.equal(result.isError, undefined, JSON.stringify(result.content));
+    assert.match(messages[0]!, /not cancel and cannot be undone/);
+    assert.deepEqual(seen.map((request) => `${request.method} ${request.path}`), ["DELETE /v1/tasks/sr_1/content"]);
+    assert.deepEqual(structured(result), {
+      taskId: "sr_1",
+      contentState: "purged",
+      purgedAt: "2026-12-12T01:00:00Z",
+      contentRemovedBy: "user",
+      billingRetained: true,
+    });
   } finally {
     await connection.close();
   }
