@@ -286,7 +286,7 @@ function resultOf<T extends z.ZodType>(result: T): z.ZodObject<{ result: T }> {
   return z.object({ result });
 }
 
-/* The real quote (CONTRACT §3). It is an estimate, not a locked price, and it reserves nothing. */
+/* The real quote. It is an estimate, not a locked price, and it reserves nothing. */
 const taskQuoteSchema = z
   .object({
     model: z.string().optional(),
@@ -464,7 +464,7 @@ function withPlainInputSchema<T extends Record<string, unknown>>(model: T): T {
   return { ...model, inputSchema: stripSchemaInternals(model.inputSchema) };
 }
 
-/** What the model should do next for each class of failure (CONTRACT §1, §3, §4). */
+/** What the model should do next for each class of failure. */
 function errorAction(error: unknown): string | undefined {
   if (error instanceof SparkRayQuoteUnusableError)
     return "No usable USD price was quoted, so nothing was created. Do not create this task; tell the user the price could not be determined and try again later.";
@@ -837,7 +837,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
       });
     }
 
-    /* The shared first round of create and retry (CONTRACT §3): the quote has already been taken;
+    /* The shared first round of create and retry: the quote has already been taken;
        an unusable quote or one over the ceiling has already thrown. With a client that can confirm,
        ask the user about this exact amount. Without one, maxCostUsd is required - checked before
        any request by the caller - and stands in for the confirmation. */
