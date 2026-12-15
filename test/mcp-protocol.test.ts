@@ -584,7 +584,7 @@ void test("discovery lists exactly the contract tools with honest annotations", 
   try {
     const { tools } = await connection.client.listTools();
     assert.deepEqual(tools.map((tool) => tool.name).sort(), [...SPARKRAY_MCP_TOOLS].sort());
-    assert.equal(tools.length, 19);
+    assert.equal(tools.length, 22);
     const readOnly = [
       "sparkray_service_status",
       "sparkray_docs_search",
@@ -598,6 +598,9 @@ void test("discovery lists exactly the contract tools with honest annotations", 
       "sparkray_download_url_create",
       "sparkray_task_quote",
       "sparkray_assets_list",
+      "sparkray_assets_usage_get",
+      "sparkray_characters_list",
+      "sparkray_character_get",
     ];
     for (const tool of tools) {
       const hints = tool.annotations ?? {};
@@ -624,7 +627,7 @@ void test("discovery lists exactly the contract tools with honest annotations", 
     assert.match(purge.description ?? "", /cannot be undone/);
     assert.match(purge.description ?? "", /NOT cancel/);
     const everything = JSON.stringify(tools);
-    for (const stale of ["quoteId", "maxCharge", "retentionSeconds", "sparkray_character", "assets_usage", "entityId", "locked price is"]) {
+    for (const stale of ["quoteId", "maxCharge", "retentionSeconds", "entityId", "locked price is"]) {
       assert.equal(everything.includes(stale), false, `no tool mentions ${stale}`);
     }
   } finally {

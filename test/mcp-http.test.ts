@@ -108,7 +108,7 @@ void test("loopback MCP HTTP enforces auth and completes a modern handshake", as
     });
     await client.connect(transport);
     const tools = await client.listTools();
-    assert.equal(tools.tools.length, 19);
+    assert.equal(tools.tools.length, 22);
     assert.ok(tools.tools.some((tool) => tool.name === "sparkray_usage_get"));
     assert.ok(tools.tools.some((tool) => tool.name === "sparkray_tasks_list"));
     assert.ok(tools.tools.some((tool) => tool.name === "sparkray_task_create"));

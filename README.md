@@ -5,12 +5,29 @@
 live SparkRay model catalog, get a free USD quote for an exact request, run image, video, audio and
 text tasks after an explicit approval, and collect the results.
 
-It runs on your own computer as a local stdio process started by the client, and calls
-`https://api.sparkray.ai` with your API key. SparkRay bills paid tasks directly in USD,
-pay-as-you-go.
+It can run either via the **hosted Streamable HTTP endpoint** (`https://mcp.sparkray.ai/mcp`, with
+OAuth 2.1 auto-discovery or a direct `sk-sr-…` API key) or on your own computer as a local stdio
+process started by the client. SparkRay bills paid tasks directly in USD, pay-as-you-go.
 
 > **Status:** not yet published to npm. Install it from source as shown below. The package
 > `@sparkray/sdk` it builds on is not on npm either, so both repositories are cloned side by side.
+
+## Hosted remote MCP (`https://mcp.sparkray.ai/mcp`)
+
+Connect any MCP client that supports Streamable HTTP directly to `https://mcp.sparkray.ai/mcp`:
+
+- **OAuth 2.1 (Cursor, Claude, VS Code, ChatGPT):** add `https://mcp.sparkray.ai/mcp` as a remote
+  MCP server. On the first unauthenticated request the server returns an RFC 9728
+  `WWW-Authenticate` header pointing to
+  `https://mcp.sparkray.ai/.well-known/oauth-protected-resource`, and your client guides you
+  through signing in and setting a daily spend cap on `https://sparkray.ai/oauth/consent`.
+  High-cost single requests additionally require one-click confirmation on
+  `https://sparkray.ai/oauth/confirm-spend/:id`.
+- **Direct API key (`sk-sr-…`):** for headless agents, CI, Codex or Gemini CLI, send
+  `Authorization: Bearer sk-sr-...` straight to `https://mcp.sparkray.ai/mcp`.
+
+Local file uploads (`sparkray_upload_file` and local `path` on `sparkray_asset_save`) are disabled
+on the hosted server; pass public HTTPS media URLs or saved `sparkray://a/<id>` asset URIs instead.
 
 ## Requirements
 
@@ -142,7 +159,7 @@ absolute path to `dist/src/mcp/stdio.js`), and `SPARKRAY_API_KEY` in the environ
 Follow these steps in your client after restarting it. Steps 1–4 are free; step 5 shows that a
 declined paid step creates nothing.
 
-1. **Discover the tools.** The client lists 19 `sparkray_*` tools.
+1. **Discover the tools.** The client lists 22 `sparkray_*` tools (21 on the hosted server, which omits `sparkray_upload_file`).
 2. **Read one model.** Ask: *"List SparkRay image models, then show me the input schema of one."*
    The client calls `sparkray_models_list` and `sparkray_model_get`. If this works, the server and
    your network are fine (the catalog needs no key permission).
@@ -179,6 +196,9 @@ All tools return structured JSON. Read-only tools are free: they create, reserve
 | `sparkray_task_purge` | **Permanent.** Delete a finished task's inputs and outputs | no | yes | yes |
 | `sparkray_upload_file` | Upload a local file; returns a `sparkray://f/…` URI | no | no | no |
 | `sparkray_assets_list` | List saved assets | yes | no | yes |
+| `sparkray_assets_usage_get` | Asset library storage plan, usage, and limits | yes | no | yes |
+| `sparkray_characters_list` | List saved characters (named image sets) | yes | no | yes |
+| `sparkray_character_get` | Read one character and its ordered reference images | yes | no | yes |
 | `sparkray_asset_save` | Save a task output, upload or local file as an asset | no | no | no |
 | `sparkray_asset_rename` | Rename an asset | no | no | yes |
 | `sparkray_asset_delete` | **Permanent.** Delete an asset (asks for confirmation) | no | yes | yes |
@@ -333,9 +353,9 @@ answer is 401. It refuses a non-loopback address, a short token, or a token equa
 Host and Origin headers must be local; request bodies are capped at 2 MiB.
 
 The same entry point has a remote mode (`SPARKRAY_MCP_REMOTE_MODE=1`) for running your own
-multi-user deployment. Every request must then carry the caller's own SparkRay key as
-`Authorization: Bearer sk-sr-…`; there is no keyless or OAuth connection, and local file uploads are
-disabled. SparkRay does not currently operate a public hosted endpoint for this server.
+multi-user API-key deployment, and `sparkray-mcp-hosted` (`node dist/src/mcp/hosted.js`) powers
+the public hosted endpoint `https://mcp.sparkray.ai/mcp` with dual-mode OAuth 2.1 + direct API key
+authentication, 15-second SSE keep-alives, and 3-layer high-cost spend confirmation.
 
 ## Troubleshooting
 

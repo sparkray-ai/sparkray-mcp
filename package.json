@@ -1,7 +1,7 @@
 {
   "name": "@sparkray/mcp",
   "version": "0.2.0",
-  "description": "Official MCP server for SparkRay: model catalog, free USD quotes, and guarded paid tasks over local stdio",
+  "description": "Official MCP server for SparkRay: model catalog, free USD quotes, and guarded paid tasks over local stdio or hosted Streamable HTTP",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -32,11 +32,16 @@
     "./http": {
       "types": "./dist/src/mcp/http.d.ts",
       "import": "./dist/src/mcp/http.js"
+    },
+    "./hosted": {
+      "types": "./dist/src/mcp/hosted.d.ts",
+      "import": "./dist/src/mcp/hosted.js"
     }
   },
   "bin": {
     "sparkray-mcp": "dist/src/mcp/stdio.js",
     "sparkray-mcp-http": "dist/src/mcp/http.js",
+    "sparkray-mcp-hosted": "dist/src/mcp/hosted.js",
     "mcp": "dist/src/mcp/stdio.js"
   },
   "files": [

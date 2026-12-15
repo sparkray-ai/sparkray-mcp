@@ -1,5 +1,15 @@
+# sparkray-mcp: hosted SparkRay MCP server (https://mcp.sparkray.ai/mcp), behind Cloudflare.
+#
+# Only non-secret settings live here. Secrets are set with `fly secrets set` / `fly secrets import`:
+#   SPARKRAY_MCP_INTERNAL_AUTH_SECRET   shared secret (>=32 bytes) matching sparkray-api
+#   SPARKRAY_MCP_STATE_SECRET           independent HMAC key (>=32 bytes) for requestState & confirmation_token
+#   SPARKRAY_MCP_INCOMING_ORIGIN_SECRET shared secret (>=32 bytes) injected by Cloudflare as X-Origin-Secret
+#   SPARKRAY_MCP_ORIGIN_SHARED_SECRET   optional outbound X-Origin-Secret for hops to sparkray-api
 app = "sparkray-mcp"
 primary_region = "iad"
+kill_signal = "SIGTERM"
+# sparkray_task_wait may hold a request for up to 200 s; give in-flight waits time to finish on shutdown.
+kill_timeout = "240s"
 
 [build]
   dockerfile = "Dockerfile"
@@ -7,26 +17,45 @@ primary_region = "iad"
 [env]
   NODE_ENV = "production"
   PORT = "8080"
-  SPARKRAY_MCP_HOST = "0.0.0.0"
-  SPARKRAY_MCP_PORT = "8080"
-  SPARKRAY_MCP_REMOTE_MODE = "1"
+  SPARKRAY_MCP_HOSTED_HOST = "0.0.0.0"
+  SPARKRAY_MCP_HOSTED_PORT = "8080"
+  SPARKRAY_MCP_RESOURCE_URI = "https://mcp.sparkray.ai/mcp"
+  # Must equal the `issuer` served by https://api.sparkray.ai/.well-known/oauth-authorization-server.
+  SPARKRAY_MCP_AUTH_SERVER_ISSUER = "https://api.sparkray.ai"
+  # Route server-to-server hops over Fly 6PN encrypted WireGuard (sub-ms, bypasses public WAF).
   SPARKRAY_API_BASE_URL = "http://sparkray-api.internal:8080"
   SPARKRAY_SERVICE_BASE_URL = "http://sparkray-api.internal:8080"
+  # Read CF-Connecting-IP only when X-Origin-Secret matches SPARKRAY_MCP_INCOMING_ORIGIN_SECRET.
+  # Without that secret this fails closed to the socket address (the Fly proxy).
+  SPARKRAY_MCP_TRUST_PROXY_HEADERS = "true"
 
 [http_service]
   internal_port = 8080
-  force_https = true
+  force_https = false
   auto_stop_machines = "off"
   auto_start_machines = true
   min_machines_running = 1
   processes = ["app"]
 
+  # Long-lived MCP requests (task waits) hold a slot each; Fly's default of 25 is far too low.
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 200
+    hard_limit = 500
+
   [[http_service.checks]]
-    interval = "30s"
+    interval = "15s"
     timeout = "5s"
     grace_period = "15s"
     method = "GET"
     path = "/healthz"
+
+[deploy]
+  strategy = "rolling"
+
+[[restart]]
+  policy = "always"
+  processes = ["app"]
 
 [[vm]]
   memory = "512mb"

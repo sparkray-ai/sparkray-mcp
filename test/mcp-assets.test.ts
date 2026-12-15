@@ -12,6 +12,9 @@ import { createSparkRayMcpFactory, SPARKRAY_MCP_TOOLS } from "../src/mcp/server.
 
 const ASSET_TOOLS = [
   "sparkray_assets_list",
+  "sparkray_assets_usage_get",
+  "sparkray_characters_list",
+  "sparkray_character_get",
   "sparkray_asset_save",
   "sparkray_asset_rename",
   "sparkray_asset_delete",
@@ -135,20 +138,85 @@ function text(result: Awaited<ReturnType<Client["callTool"]>>): string {
   return first?.type === "text" ? first.text : "";
 }
 
-void test("the asset tools are registered with honest annotations, and removed routes are gone", async () => {
+void test("all asset and character tools are registered with honest annotations", async () => {
   const connection = await connect(recorder([]).fetch);
   try {
     const { tools } = await connection.client.listTools();
     for (const name of ASSET_TOOLS) assert.ok((SPARKRAY_MCP_TOOLS as readonly string[]).includes(name));
     const byName = new Map(tools.map((tool) => [tool.name, tool]));
     assert.equal(byName.get("sparkray_assets_list")?.annotations?.readOnlyHint, true);
+    assert.equal(byName.get("sparkray_assets_usage_get")?.annotations?.readOnlyHint, true);
+    assert.equal(byName.get("sparkray_characters_list")?.annotations?.readOnlyHint, true);
+    assert.equal(byName.get("sparkray_character_get")?.annotations?.readOnlyHint, true);
     assert.equal(byName.get("sparkray_asset_save")?.annotations?.readOnlyHint, false);
     assert.equal(byName.get("sparkray_asset_delete")?.annotations?.destructiveHint, true);
     assert.equal(byName.get("sparkray_asset_rename")?.annotations?.destructiveHint, false);
     assert.match(byName.get("sparkray_assets_list")?.description ?? "", /sparkray:\/\/a\//);
-    for (const gone of ["sparkray_assets_usage_get", "sparkray_characters_list", "sparkray_character_get"]) {
-      assert.equal(byName.has(gone), false, `${gone} has no route in the contract`);
-    }
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("assets_usage_get, characters_list and character_get call the library endpoints", async () => {
+  const character = {
+    id: "ent_1",
+    kind: "character",
+    name: "Nova",
+    note: "Lead character",
+    coverAssetId: "ast_1",
+    cover: asset("ast_1"),
+    assets: [asset("ast_1")],
+    count: 1,
+    createdAt: "2026-12-10T00:00:00Z",
+    updatedAt: "2026-12-10T00:00:00Z",
+  };
+  const api = recorder([
+    envelope({
+      tier: { id: "starter", name: "Starter", minTopupUsd: "10", maxBytes: 524288000, maxCount: 200, maxFileBytes: 52428800 },
+      usage: { count: 3, bytes: 2048000 },
+      limits: { maxCount: 200, maxBytes: 524288000 },
+      full: false,
+      nextTier: null,
+      tiers: [],
+      dailyCreateLimit: 50,
+      createdToday: 2,
+    }),
+    envelope({ items: [character], nextCursor: "cur_ent_2" }),
+    envelope(character),
+  ]);
+  const connection = await connect(api.fetch);
+  try {
+    const usage = await connection.client.callTool({
+      name: "sparkray_assets_usage_get",
+      arguments: {},
+    });
+    assert.equal(usage.isError, undefined, text(usage));
+    assert.equal(api.calls[0]?.url.pathname, "/api/v1/assets/usage");
+    assert.equal(
+      (usage.structuredContent as { result: { dailyCreateLimit: number } }).result.dailyCreateLimit,
+      50,
+    );
+
+    const chars = await connection.client.callTool({
+      name: "sparkray_characters_list",
+      arguments: { assetId: "sparkray://a/ast_1", limit: 10 },
+    });
+    assert.equal(chars.isError, undefined, text(chars));
+    assert.equal(api.calls[1]?.url.pathname, "/api/v1/assets/entities");
+    assert.equal(api.calls[1]?.url.searchParams.get("assetId"), "ast_1");
+    assert.equal(api.calls[1]?.url.searchParams.get("limit"), "10");
+    assert.equal(
+      (chars.structuredContent as { result: { items: Array<{ id: string }> } }).result.items[0]?.id,
+      "ent_1",
+    );
+
+    const one = await connection.client.callTool({
+      name: "sparkray_character_get",
+      arguments: { characterId: "ent_1" },
+    });
+    assert.equal(one.isError, undefined, text(one));
+    assert.equal(api.calls[2]?.url.pathname, "/api/v1/assets/entities/ent_1");
+    assert.equal((one.structuredContent as { result: { name: string } }).result.name, "Nova");
   } finally {
     await connection.close();
   }

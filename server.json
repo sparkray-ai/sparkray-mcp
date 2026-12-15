@@ -9,6 +9,12 @@
     "url": "https://github.com/sparkray-ai/sparkray-mcp",
     "source": "github"
   },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.sparkray.ai/mcp"
+    }
+  ],
   "packages": [
     {
       "registryType": "npm",
