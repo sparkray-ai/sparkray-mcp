@@ -9,8 +9,12 @@ WORKDIR /app
 COPY package.json tsconfig.json ./
 COPY scripts ./scripts
 COPY src ./src
+COPY vendor* ./vendor/
 
-RUN npm install --no-audit --no-fund \
+RUN if [ -f vendor/sparkray-sdk.tgz ]; then \
+      node -e 'const fs=require("fs"),p=JSON.parse(fs.readFileSync("package.json","utf8"));p.dependencies["@sparkray/sdk"]="file:./vendor/sparkray-sdk.tgz";fs.writeFileSync("package.json",JSON.stringify(p,null,2)+"\n")'; \
+    fi \
+  && npm install --no-audit --no-fund \
   && npm run build \
   && test -f dist/src/mcp/hosted.js \
   && chmod 0755 dist/src/mcp/hosted.js \
