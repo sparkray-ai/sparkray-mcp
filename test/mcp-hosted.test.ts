@@ -271,7 +271,7 @@ void test("dual-mode auth: direct sk-sr-... API key Bearer bypasses OAuth intros
     });
     await client.connect(transport);
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 21, "22 tools minus local-only sparkray_upload_file");
+    assert.equal(tools.length, 22, "23 tools minus local-only sparkray_upload_file");
     assert.equal(tools.some((t) => t.name === "sparkray_upload_file"), false);
 
     // Local path is omitted from sparkray_asset_save schema in hosted mode.

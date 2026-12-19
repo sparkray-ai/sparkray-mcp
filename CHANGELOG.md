@@ -3,6 +3,7 @@
 ## 0.2.0 — Unreleased
 
 ### Added
+- `sparkray_prompt_enhance` with cost confirmation, plus SDK-backed character and storage reads.
 - Fail-closed spend guard on `sparkray_task_create` and `sparkray_task_retry`, built on the
   `@sparkray/sdk` 0.2.0 guard: every call takes a fresh free quote; a quote without a usable USD
   amount, a worst case above `maxCostUsd`, or pricing unavailable creates nothing. The quoted amount
@@ -15,7 +16,7 @@
   `outputFiles`; a wait timeout returns the task ID with an instruction to resume.
 - Errors carry `requestId` and a next `action` for each contract case.
 - `webhookUrl` on create; `model` / `state` filters on usage; multi-state filter on task listing.
-- Manifest consistency tests (versions, names, environment variables, no hosted endpoint) and a
+- Manifest consistency tests (versions, names, environment variables, hosted endpoint) and a
   README tool coverage test.
 
 ### Changed
@@ -31,12 +32,10 @@
   acceptance check, and the spend-guard behavior.
 
 ### Removed
-- `sparkray_characters_list`, `sparkray_character_get` and `sparkray_assets_usage_get` (no such
-  routes), saving an asset from a URL, asset `index` / `collectionId` / `entityId` / cursor paging.
+- Saving an asset from a URL, asset `index` / `collectionId` / `entityId` / cursor paging.
 - The `retentionSeconds` create option (not in the contract) and the `callBackUrl` argument
   (use `webhookUrl`).
 - Every reference to `quoteId`, quote `estimatedCost`, `maxCharge` and `expiresAt`.
-- The hosted endpoint entry (`remotes`) from `server.json` and every claim of a hosted connection.
 
 ## 0.1.0 - 2026-12-09
 

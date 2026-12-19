@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.sparkray-ai/mcp",
   "title": "SparkRay MCP",
-  "description": "SparkRay model catalog, free USD quotes and confirmed or budget-capped paid image, video, audio and text tasks.",
+  "description": "SparkRay catalog, Library, free USD quotes, confirmed paid tasks and sparkray_prompt_enhance.",
   "version": "0.2.0",
   "websiteUrl": "https://sparkray.ai/",
   "repository": {

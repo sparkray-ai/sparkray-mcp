@@ -88,9 +88,9 @@ void test("package.json exposes the hosted entrypoint and binary", () => {
   assert.equal(bins["sparkray-mcp-hosted"], "dist/src/mcp/hosted.js");
 });
 
-void test("the README documents all 22 tools and the hosted remote MCP endpoint", async () => {
+void test("the README documents all 23 tools and the hosted remote MCP endpoint", async () => {
   const { SPARKRAY_MCP_TOOLS } = await import("../src/mcp/server.js");
-  assert.equal(SPARKRAY_MCP_TOOLS.length, 22);
+  assert.equal(SPARKRAY_MCP_TOOLS.length, 23);
   const readme = readFileSync(new URL("README.md", repoRoot), "utf8");
   for (const tool of SPARKRAY_MCP_TOOLS) assert.ok(readme.includes(tool), `README misses ${tool}`);
   assert.ok(readme.includes("https://mcp.sparkray.ai/mcp"), "README misses hosted endpoint");

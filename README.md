@@ -159,7 +159,7 @@ absolute path to `dist/src/mcp/stdio.js`), and `SPARKRAY_API_KEY` in the environ
 Follow these steps in your client after restarting it. Steps 1–4 are free; step 5 shows that a
 declined paid step creates nothing.
 
-1. **Discover the tools.** The client lists 22 `sparkray_*` tools (21 on the hosted server, which omits `sparkray_upload_file`).
+1. **Discover the tools.** The client lists 23 `sparkray_*` tools (22 on the hosted server, which omits `sparkray_upload_file`).
 2. **Read one model.** Ask: *"List SparkRay image models, then show me the input schema of one."*
    The client calls `sparkray_models_list` and `sparkray_model_get`. If this works, the server and
    your network are fine (the catalog needs no key permission).
@@ -190,6 +190,7 @@ All tools return structured JSON. Read-only tools are free: they create, reserve
 | `sparkray_task_get` | One task, with cost labeled and output files listed | yes | no | yes |
 | `sparkray_task_wait` | Poll one task until it finishes (up to 300 s per call) | yes | no | yes |
 | `sparkray_download_url_create` | Fresh short-lived URL for one output file | yes | no | no |
+| `sparkray_prompt_enhance` | **Paid.** Rewrite `prompt` with optional `taskType`, `approach` and `look` after form confirmation. Returns the rewrite and `costUsd` | no | no | no |
 | `sparkray_task_quote` | Free USD quote for an exact model and input | yes | no | yes |
 | `sparkray_task_create` | **Paid.** Create a task after a quote and approval | no | no | no |
 | `sparkray_task_retry` | **Paid.** Run a finished task's request again as a new task | no | no | no |
@@ -209,7 +210,11 @@ public HTTPS URL that receives `task.succeeded` / `task.failed`) and optional `i
 
 ## How spending is protected
 
-Every paid call is **quote → approval → create**, and it fails closed:
+Prompt enhancement reads the free public offer and shows the maximum USD reservation in a
+confirmation form. If the price or the form is unavailable, the tool stops before sending the
+prompt. A rewrite returns synchronously and does not start generation.
+
+Task creation and retry follow **quote → approval → create** and fail closed:
 
 1. The tool takes a fresh, free quote for the exact request. The quote is an estimate, not a locked
    price. If it has no usable USD amount (missing, empty, malformed, zero or negative), or pricing

@@ -465,7 +465,7 @@ const characterListSchema = z
    case travel inside the signed, TTL-bound request state, so the create that follows an "accept"
    sends exactly the amount the user was shown as expectedCost. */
 const billableStateSchema = z.object({
-  action: z.enum(["create_task", "retry_task", "purge_task", "delete_asset"]),
+  action: z.enum(["create_task", "retry_task", "purge_task", "delete_asset", "enhance_prompt"]),
   fingerprint: z.string(),
   idempotencyKey: z.string(),
   amountUsd: z.string().optional(),
@@ -500,6 +500,7 @@ export const SPARKRAY_MCP_TOOLS = [
   "sparkray_task_wait",
   "sparkray_upload_file",
   "sparkray_download_url_create",
+  "sparkray_prompt_enhance",
   "sparkray_task_quote",
   "sparkray_task_create",
   "sparkray_task_retry",
@@ -925,92 +926,6 @@ async function buildTaskToolResult(
   return result;
 }
 
-type InternalApiRequester = {
-  apiRequest: <T>(
-    method: "GET" | "POST" | "PATCH" | "DELETE",
-    path: string,
-    configuration: {
-      surface: "job" | "unified";
-      retryable?: boolean;
-      signal?: AbortSignal | undefined;
-      capability?: string;
-    },
-  ) => Promise<T>;
-};
-
-type AssetsExtended = SparkRayClient["assets"] & {
-  usage?: (options?: { signal?: AbortSignal }) => Promise<unknown>;
-  characters?: {
-    list: (options?: {
-      assetId?: string;
-      cursor?: string;
-      limit?: number;
-      signal?: AbortSignal;
-    }) => Promise<unknown>;
-    get: (characterId: string, options?: { signal?: AbortSignal }) => Promise<unknown>;
-  };
-};
-
-function stripAssetUriPrefix(raw: string): string {
-  const trimmed = raw.trim();
-  return trimmed.startsWith("sparkray://a/") ? trimmed.slice("sparkray://a/".length) : trimmed;
-}
-
-async function fetchAssetUsage(client: SparkRayClient, signal: AbortSignal | undefined): Promise<unknown> {
-  const extended = client.assets as AssetsExtended;
-  if (typeof extended.usage === "function") {
-    return extended.usage(signal === undefined ? {} : { signal });
-  }
-  return (client as unknown as InternalApiRequester).apiRequest("GET", "/assets/usage", {
-    surface: "job",
-    retryable: true,
-    signal,
-    capability: "read_assets",
-  });
-}
-
-async function listCharacters(
-  client: SparkRayClient,
-  params: { assetId?: string; cursor?: string; limit?: number; signal?: AbortSignal },
-): Promise<unknown> {
-  const extended = client.assets as AssetsExtended;
-  if (typeof extended.characters?.list === "function") {
-    return extended.characters.list(params);
-  }
-  const query = new URLSearchParams();
-  if (params.assetId !== undefined) query.set("assetId", stripAssetUriPrefix(params.assetId));
-  if (params.cursor !== undefined) query.set("cursor", params.cursor);
-  if (params.limit !== undefined) query.set("limit", String(params.limit));
-  const suffix = query.size > 0 ? `?${query.toString()}` : "";
-  return (client as unknown as InternalApiRequester).apiRequest("GET", `/assets/entities${suffix}`, {
-    surface: "job",
-    retryable: true,
-    signal: params.signal,
-    capability: "read_assets",
-  });
-}
-
-async function getCharacter(
-  client: SparkRayClient,
-  characterId: string,
-  signal: AbortSignal | undefined,
-): Promise<unknown> {
-  const extended = client.assets as AssetsExtended;
-  if (typeof extended.characters?.get === "function") {
-    return extended.characters.get(characterId, signal === undefined ? {} : { signal });
-  }
-  return (client as unknown as InternalApiRequester).apiRequest(
-    "GET",
-    `/assets/entities/${encodeURIComponent(characterId)}`,
-    {
-      surface: "job",
-      retryable: true,
-      signal,
-      capability: "read_assets",
-    },
-  );
-}
-
 /**
  * The directory prefixes that may be read from.
  *
@@ -1135,6 +1050,8 @@ function declinedMessage(action: BillableState["action"]): string {
       return "operation declined; no task was created and no funds were reserved or charged (only the free price quote had been requested)";
     case "retry_task":
       return "operation declined; no retry task was created and no funds were reserved or charged (only the source task and the free price quote had been read)";
+    case "enhance_prompt":
+      return "Prompt enhancement declined. Only the free offer was read.";
     case "purge_task":
       return "operation declined; nothing was destroyed and no SparkRay request was made";
     case "delete_asset":
@@ -1201,13 +1118,13 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
 
   const instructions = isHosted
     ? "Use the live model catalog as the only source of model IDs and input schemas. Reading models, quotes, tasks, balance, usage, assets and characters is free. " +
-      "Spending money is always quote -> user approval -> create: sparkray_task_create and sparkray_task_retry take a free quote and ask the user to confirm the USD amount when this client supports confirmations; when it does not, they return the quote and a signed confirmation_token (or accept an explicit user-approved maxCostUsd). Never pass confirmation_token or raise maxCostUsd without explicit user approval. " +
+      "Prompt enhancement is paid and needs form confirmation. Generation follows quote -> user approval -> create: sparkray_task_create and sparkray_task_retry take a free quote and ask the user to confirm the USD amount when this client supports confirmations; when it does not, they return the quote and a signed confirmation_token (or accept an explicit user-approved maxCostUsd). Never pass confirmation_token or raise maxCostUsd without explicit user approval. " +
       `Requests whose worst-case charge exceeds USD ${highCostConfirmThresholdUsd} on an OAuth connection require web confirmation on sparkray.ai before any funds are reserved. ` +
       "Keep every taskId and idempotencyKey you get back. After a timeout or transport error on a create, call again with the same idempotencyKey and unchanged arguments; never create under a new key. A task with reviewPending or pendingVerification exists and is being verified: keep polling, never resubmit. A wait timeout does not stop the task: resume waiting with the same taskId. " +
       "A task's cost is a reservation until settled is true, then the final charge. There is no cancel API. " +
       "This hosted connector cannot read local files from the user's computer: pass public HTTPS media URLs or saved sparkray://a/<id> asset references directly in model input fields."
     : "Use the live model catalog as the only source of model IDs and input schemas. Reading models, quotes, tasks, balance and usage is free. " +
-      "Spending money is always quote -> user approval -> create: sparkray_task_create and sparkray_task_retry take a free quote and ask the user to confirm the USD amount when this client supports confirmations; when it does not, call sparkray_task_quote, show the user worstCaseUsd, and pass only the amount the user approved as maxCostUsd. Never choose or raise maxCostUsd yourself. If a quote has no usable USD amount, nothing may be created. " +
+      "Prompt enhancement is paid and needs form confirmation. Generation follows quote -> user approval -> create: sparkray_task_create and sparkray_task_retry take a free quote and ask the user to confirm the USD amount when this client supports confirmations; when it does not, call sparkray_task_quote, show the user worstCaseUsd, and pass only the amount the user approved as maxCostUsd. Never choose or raise maxCostUsd yourself. If a quote has no usable USD amount, nothing may be created. " +
       "Keep every taskId and idempotencyKey you get back. After a timeout or transport error on a create, call again with the same idempotencyKey and unchanged arguments; never create under a new key. A task with reviewPending or pendingVerification exists and is being verified: keep polling, never resubmit. A wait timeout does not stop the task: resume waiting with the same taskId. " +
       "A task's cost is a reservation until settled is true, then the final charge. There is no cancel API. sparkray_task_purge permanently deletes a finished task's inputs and outputs (billing records stay); call it only for a task the user named. " +
       "When the user refers to a file on their own computer, call sparkray_upload_file with the absolute path and put the returned sparkray:// URI in the model input; ask the user for the full path rather than guessing a folder. To keep a file for later generations, save it with sparkray_asset_save and use the returned sparkray://a/<id> uri; uploads (sparkray://f/) are temporary.";
@@ -2158,6 +2075,55 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
 
     if (allowsCapability("run_models")) {
       server.registerTool(
+        "sparkray_prompt_enhance",
+        {
+          title: "Enhance a SparkRay prompt",
+          description: "Paid rewrite with explicit form confirmation. Returns prompt, taskId and costUsd. No generation task is submitted.",
+          inputSchema: z.object({
+            prompt: z.string().trim().min(1).max(4000),
+            taskType: z.enum(["character-animation", "chat", "image-edit", "image-to-image", "image-to-video",
+              "reference-to-video", "text-to-image", "text-to-video", "video-edit", "video-extend"]).optional(),
+            approach: z.enum(["balanced", "expand", "tighten", "polish", "structure"]).optional(),
+            look: z.enum(["cinematic", "photoreal", "anime", "illustration", "3d-render", "product-shot"]).optional(),
+            model: z.string().optional(),
+            direction: z.string().max(1200).optional(),
+            language: z.enum(["same", "en"]).optional(),
+            locale: z.string().optional(),
+            idempotencyKey: idempotencyKeySchema.optional(),
+          }).strict(),
+          outputSchema: resultOf(z.object({
+            prompt: z.string(), costUsd: z.string(), taskId: z.string(),
+            settled: z.boolean(), replayed: z.boolean(),
+          }).passthrough()),
+          annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+        },
+        async (args, ctx) => {
+          const confirmation = readConfirmation("enhance_prompt", args, ctx);
+          if (confirmation.kind === "refused") return confirmation.result;
+          if (confirmation.kind === "first_round") {
+            if (!canConfirm(ctx)) return toolError(new Error("Paid prompt enhancement requires form confirmation. No request was sent."));
+            let maximum: string;
+            try {
+              const offer = await client.getPromptEnhanceOffer({ signal: ctx.mcpReq.signal });
+              maximum = evaluateQuote({ amountUsd: offer.available === true ? offer.maxCostUsd : undefined }).amountUsd;
+            } catch (error) {
+              return toolError(error);
+            }
+            const key = args.idempotencyKey ?? randomUUID();
+            return askToConfirm(
+              { action: "enhance_prompt", fingerprint: fingerprint("enhance_prompt", args), idempotencyKey: key },
+              ctx,
+              `Enhance this prompt? Up to USD ${maximum} will be reserved. Idempotency-Key: ${key}`,
+            );
+          }
+          const { idempotencyKey: _, ...input } = args;
+          return safely(() => client.enhancePrompt(input, {
+            signal: ctx.mcpReq.signal, idempotencyKey: confirmation.state.idempotencyKey,
+          }));
+        },
+      );
+
+      server.registerTool(
         "sparkray_task_create",
         {
           title: "Create a paid SparkRay task",
@@ -2658,7 +2624,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
             openWorldHint: true,
           },
         },
-        async (_args, ctx) => safely(() => fetchAssetUsage(client, ctx.mcpReq.signal)),
+        async (_args, ctx) => safely(() => client.getAssetsUsage({ signal: ctx.mcpReq.signal })),
       );
 
       server.registerTool(
@@ -2667,13 +2633,13 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           title: "List SparkRay characters",
           description:
             "List the characters in the asset library this key reaches: named sets of images, each image an asset with its own uri. Newest first, one page at a time; pass nextCursor back as cursor to continue. " +
-            "Pass assetId to find the characters that contain one asset. Free and read-only. Needs the read_assets permission. " +
+            "Pass assetId to filter this page by reference asset. Empty pages may still have a nextCursor. Free and read-only. Needs the read_assets permission. " +
             characterUsage,
           inputSchema: z
             .object({
               assetId: assetIdSchema
                 .optional()
-                .describe("Only the characters that contain this asset (ast_… or sparkray://a/<id>)."),
+                .describe("Filter the current page by this asset (ast_… or sparkray://a/<id>)."),
               cursor: z.string().min(1).optional(),
               limit: z.number().int().min(1).max(100).default(20),
             })
@@ -2687,14 +2653,17 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           },
         },
         async ({ assetId, cursor, limit }, ctx) =>
-          safely(() =>
-            listCharacters(client, {
-              ...(assetId === undefined ? {} : { assetId }),
+          safely(async () => {
+            const page = await client.listAssetEntities({
+              kind: "character",
               ...(cursor === undefined ? {} : { cursor }),
               limit,
-              ...(ctx.mcpReq.signal === undefined ? {} : { signal: ctx.mcpReq.signal }),
-            }),
-          ),
+              signal: ctx.mcpReq.signal,
+            });
+            if (!assetId) return page;
+            const id = assetId.trim().replace("sparkray://a/", "");
+            return { ...page, items: page.items.filter(item => item.assets.some(asset => asset.id === id)) };
+          }),
       );
 
       server.registerTool(
@@ -2722,7 +2691,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           },
         },
         async ({ characterId }, ctx) =>
-          safely(() => getCharacter(client, characterId, ctx.mcpReq.signal)),
+          safely(() => client.getAssetEntity(characterId, { signal: ctx.mcpReq.signal })),
       );
     }
 

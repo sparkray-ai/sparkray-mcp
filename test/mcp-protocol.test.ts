@@ -584,7 +584,7 @@ void test("discovery lists exactly the contract tools with honest annotations", 
   try {
     const { tools } = await connection.client.listTools();
     assert.deepEqual(tools.map((tool) => tool.name).sort(), [...SPARKRAY_MCP_TOOLS].sort());
-    assert.equal(tools.length, 22);
+    assert.equal(tools.length, 23);
     const readOnly = [
       "sparkray_service_status",
       "sparkray_docs_search",

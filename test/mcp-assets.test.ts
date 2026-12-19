@@ -181,7 +181,7 @@ void test("assets_usage_get, characters_list and character_get call the library 
       dailyCreateLimit: 50,
       createdToday: 2,
     }),
-    envelope({ items: [character], nextCursor: "cur_ent_2" }),
+    envelope({ items: [character, { ...character, id: "ent_2", assets: [] }], nextCursor: "cur_ent_2" }),
     envelope(character),
   ]);
   const connection = await connect(api.fetch);
@@ -203,13 +203,14 @@ void test("assets_usage_get, characters_list and character_get call the library 
     });
     assert.equal(chars.isError, undefined, text(chars));
     assert.equal(api.calls[1]?.url.pathname, "/api/v1/assets/entities");
-    assert.equal(api.calls[1]?.url.searchParams.get("assetId"), "ast_1");
+    assert.equal(api.calls[1]?.url.searchParams.get("kind"), "character");
     assert.equal(api.calls[1]?.url.searchParams.get("limit"), "10");
     assert.equal(
       (chars.structuredContent as { result: { items: Array<{ id: string }> } }).result.items[0]?.id,
       "ent_1",
     );
 
+    assert.equal((chars.structuredContent as { result: { items: unknown[] } }).result.items.length, 1);
     const one = await connection.client.callTool({
       name: "sparkray_character_get",
       arguments: { characterId: "ent_1" },
@@ -421,3 +422,31 @@ void test("asset_delete sends nothing when declined and deletes after confirmati
   }
 });
 
+
+void test("prompt enhancement requires approval before sending the paid request", async () => {
+  for (const choice of ["decline", "accept"] as const) {
+    const api = recorder([envelope({ available: true, maxCostUsd: "0.006" }), envelope({ prompt: "Sunrise", costUsd: "0.001", taskId: "sr_1", settled: true, replayed: false })]);
+    const messages: string[] = [];
+    const connection = await connect(api.fetch, choice, messages);
+    try {
+      const result = await connection.client.callTool({
+        name: "sparkray_prompt_enhance",
+        arguments: { prompt: "sun", taskType: "text-to-image", look: "anime", idempotencyKey: "rewrite-1" },
+      });
+      assert.match(messages[0] ?? "", /USD 0.006/);
+      assert.equal(api.calls[0]?.url.pathname, "/console/v1/catalog/prompt-enhance");
+      assert.equal(api.calls[0]?.headers.has("Authorization"), false);
+      if (choice === "decline") {
+        assert.equal(result.isError, true);
+        assert.equal(api.calls.length, 1);
+      } else {
+        assert.equal(result.isError, undefined, text(result));
+        assert.equal(api.calls[1]?.url.pathname, "/api/v1/prompts/enhance");
+        assert.deepEqual(api.calls[1]?.body, { prompt: "sun", task: "text-to-image", look: "anime" });
+        assert.equal(api.calls[1]?.headers.get("Idempotency-Key"), "rewrite-1");
+      }
+    } finally {
+      await connection.close();
+    }
+  }
+});
