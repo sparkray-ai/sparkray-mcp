@@ -20,6 +20,7 @@ import { z } from "zod";
 
 import {
   collectOutputFiles,
+  compareQuotes,
   DOCUMENTATION,
   evaluateQuote,
   isReviewPending,
@@ -499,6 +500,8 @@ export const SPARKRAY_MCP_TOOLS = [
   "sparkray_task_get",
   "sparkray_task_wait",
   "sparkray_upload_file",
+  "sparkray_file_import",
+  "sparkray_quotes_compare",
   "sparkray_download_url_create",
   "sparkray_prompt_enhance",
   "sparkray_task_quote",
@@ -1122,7 +1125,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
       `Requests whose worst-case charge exceeds USD ${highCostConfirmThresholdUsd} on an OAuth connection require web confirmation on sparkray.ai before any funds are reserved. ` +
       "Keep every taskId and idempotencyKey you get back. After a timeout or transport error on a create, call again with the same idempotencyKey and unchanged arguments; never create under a new key. A task with reviewPending or pendingVerification exists and is being verified: keep polling, never resubmit. A wait timeout does not stop the task: resume waiting with the same taskId. " +
       "A task's cost is a reservation until settled is true, then the final charge. There is no cancel API. " +
-      "This hosted connector cannot read local files from the user's computer: pass public HTTPS media URLs or saved sparkray://a/<id> asset references directly in model input fields."
+      "This hosted connector cannot read local files from the user's computer: use sparkray_file_import for direct public HTTPS files, or pass public HTTPS media URLs or saved sparkray://a/<id> asset references directly in model input fields."
     : "Use the live model catalog as the only source of model IDs and input schemas. Reading models, quotes, tasks, balance and usage is free. " +
       "Prompt enhancement is paid and needs form confirmation. Generation follows quote -> user approval -> create: sparkray_task_create and sparkray_task_retry take a free quote and ask the user to confirm the USD amount when this client supports confirmations; when it does not, call sparkray_task_quote, show the user worstCaseUsd, and pass only the amount the user approved as maxCostUsd. Never choose or raise maxCostUsd yourself. If a quote has no usable USD amount, nothing may be created. " +
       "Keep every taskId and idempotencyKey you get back. After a timeout or transport error on a create, call again with the same idempotencyKey and unchanged arguments; never create under a new key. A task with reviewPending or pendingVerification exists and is being verified: keep polling, never resubmit. A wait timeout does not stop the task: resume waiting with the same taskId. " +
@@ -1945,6 +1948,61 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
       );
     }
 
+    if (allowsCapability("run_models")) {
+      server.registerTool(
+        "sparkray_file_import",
+        {
+          title: "Import remote media or LoRA weights",
+          description: "Import a direct public HTTPS file into temporary storage. Use its sparkray://f/ URI in model input. No generation. Never supply credentials or a local path.",
+          inputSchema: z.strictObject({
+            url: z.string().url().max(8192).refine((value) => {
+              if (!/^https:\/\/[^/@]+\//i.test(value) || /[\s\\#]/.test(value)) return false;
+              try {
+                const url = new URL(value);
+                const host = url.hostname.replace(/\.$/, "");
+                return !url.username && !url.password && !url.port && url.pathname !== "/" &&
+                  /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}$/i.test(host) &&
+                  !/\.(localhost|local|internal)$/i.test(host);
+              } catch { return false; }
+            }, "Use a direct public HTTPS file URL without credentials or fragments.")
+              .describe("Public HTTPS file URL with a DNS hostname. No IP addresses, local paths or fragments."),
+          }),
+          outputSchema: resultOf(uploadedFileSchema),
+          annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+        },
+        async ({ url }, ctx) => safely(() => client.importFile({ url }, { signal: ctx.mcpReq.signal })),
+      );
+
+      server.registerTool(
+        "sparkray_quotes_compare",
+        {
+          title: "Compare exact USD quotes",
+          description: "Quote the same input concurrently across 2–8 models. Sorted by USD reservation, unsupported inputs last. Free, no tasks or reservations.",
+          inputSchema: z.object({
+            models: z.array(z.string().trim().min(1)).min(2).max(8).describe("Exact catalog model IDs"),
+            input: z.record(z.string(), z.unknown()).describe("Same model input for every candidate"),
+          }),
+          outputSchema: resultOf(z.array(z.object({
+            model: z.string(), usdAmount: z.string().nullable(), unit: z.string().nullable(), error: z.string().optional(),
+          }))),
+          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+        },
+        async ({ models, input }, ctx) => {
+          try {
+            const rows = await compareQuotes(client, models, input, { signal: ctx.mcpReq.signal });
+            const text = [
+              "Model | USD | Unit | Error",
+              ...rows.map(row => [row.model, row.usdAmount, row.unit, row.error]
+                .map(cell => (cell ?? "").replace(/[|\r\n]/g, " ")).join(" | ")),
+            ].join("\n");
+            return { structuredContent: { result: rows }, content: [{ type: "text", text }] };
+          } catch (error) {
+            return toolError(error);
+          }
+        },
+      );
+    }
+
     /* Local file upload. Removed completely in hosted mode (where the server cannot and must not
      * read files from any local filesystem). */
     if (!isHosted) {
@@ -2729,6 +2787,26 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
         ],
       }),
     );
+
+    const studioPrompts = [
+      ["sparkray_cinema_shot", "Plan a cinema shot",
+        "Write a director’s shot blueprint with composition, camera position and motion, lens focal length, lighting, color palette and duration. Translate it into a single feasible prompt. Keep unsupported controls in the prose."],
+      ["sparkray_multi_shot_storyboard", "Build a multi-shot storyboard",
+        "Number each shot and carry wardrobe, lighting and screen direction across cuts. Quote text-to-image keyframes first. After approval, generate and review the frames. Pass each approved image into its image-to-video clip, re-quote every clip and show the stage totals before asking to spend."],
+      ["sparkray_cast_consistent_video", "Keep a Cast character consistent",
+        "Use sparkray_characters_list then sparkray_character_get. Confirm the character and permission to use the likeness. Take a stable sparkray://a/ image URI from the character assets, never a preview URL or entity ID. Reuse that reference and identity description for every supported reference-to-video shot."],
+      ["sparkray_enhance_and_generate", "Enhance a prompt and generate",
+        "Prompt enhancement is separately paid. Ask for approval of the rewrite cost before sparkray_prompt_enhance. Show the rewrite for review. Quote generation with the approved rewritten prompt and ask separately for generation approval."],
+    ] as const;
+    for (const [name, title, workflow] of studioPrompts) {
+      server.registerPrompt(name, {
+        title, description: workflow, argsSchema: z.object({ goal: z.string().trim().min(1) }),
+      }, ({ goal }) => ({
+        messages: [{ role: "user", content: { type: "text",
+          text: `Goal: ${goal}\n${workflow} Check the live schema with sparkray_model_get. Before each generation call sparkray_task_quote, show worstCaseUsd in USD and wait for explicit approval. Only then use sparkray_task_create with the approved maxCostUsd. Keep the idempotency key and resume sparkray_task_wait with the same taskId.`,
+        } }],
+      }));
+    }
 
     server.registerPrompt(
       "sparkray_generation_workflow",

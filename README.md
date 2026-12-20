@@ -159,7 +159,7 @@ absolute path to `dist/src/mcp/stdio.js`), and `SPARKRAY_API_KEY` in the environ
 Follow these steps in your client after restarting it. Steps 1–4 are free; step 5 shows that a
 declined paid step creates nothing.
 
-1. **Discover the tools.** The client lists 23 `sparkray_*` tools (22 on the hosted server, which omits `sparkray_upload_file`).
+1. **Discover the tools.** The client lists 25 `sparkray_*` tools (24 on the hosted server, which omits `sparkray_upload_file`).
 2. **Read one model.** Ask: *"List SparkRay image models, then show me the input schema of one."*
    The client calls `sparkray_models_list` and `sparkray_model_get`. If this works, the server and
    your network are fine (the catalog needs no key permission).
@@ -191,6 +191,8 @@ All tools return structured JSON. Read-only tools are free: they create, reserve
 | `sparkray_task_wait` | Poll one task until it finishes (up to 300 s per call) | yes | no | yes |
 | `sparkray_download_url_create` | Fresh short-lived URL for one output file | yes | no | no |
 | `sparkray_prompt_enhance` | **Paid.** Rewrite `prompt` with optional `taskType`, `approach` and `look` after form confirmation. Returns the rewrite and `costUsd` | no | no | no |
+| `sparkray_file_import` | Import public HTTPS media or LoRA weights, including on hosted MCP | no | no | no |
+| `sparkray_quotes_compare` | Compare 2–8 exact USD quotes for the same input | yes | no | yes |
 | `sparkray_task_quote` | Free USD quote for an exact model and input | yes | no | yes |
 | `sparkray_task_create` | **Paid.** Create a task after a quote and approval | no | no | no |
 | `sparkray_task_retry` | **Paid.** Run a finished task's request again as a new task | no | no | no |
@@ -384,3 +386,5 @@ authentication, 15-second SSE keep-alives, and 3-layer high-cost spend confirmat
 - Documentation: <https://sparkray.ai/docs>
 - Security: see [SECURITY.md](SECURITY.md)
 - License: MIT
+
+Studio prompts accept a `goal` string. Use `sparkray_cinema_shot`, `sparkray_multi_shot_storyboard`, `sparkray_cast_consistent_video` or `sparkray_enhance_and_generate` to plan each step and its approvals.

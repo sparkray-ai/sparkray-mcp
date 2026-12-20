@@ -584,7 +584,7 @@ void test("discovery lists exactly the contract tools with honest annotations", 
   try {
     const { tools } = await connection.client.listTools();
     assert.deepEqual(tools.map((tool) => tool.name).sort(), [...SPARKRAY_MCP_TOOLS].sort());
-    assert.equal(tools.length, 23);
+    assert.equal(tools.length, 25);
     const readOnly = [
       "sparkray_service_status",
       "sparkray_docs_search",
@@ -597,6 +597,7 @@ void test("discovery lists exactly the contract tools with honest annotations", 
       "sparkray_task_wait",
       "sparkray_download_url_create",
       "sparkray_task_quote",
+      "sparkray_quotes_compare",
       "sparkray_assets_list",
       "sparkray_assets_usage_get",
       "sparkray_characters_list",
@@ -1164,4 +1165,50 @@ void test("purge: declined or unsupported sends nothing; accepted deletes conten
   } finally {
     await connection.close();
   }
+});
+
+void test("hosted imports HTTPS only, compares exact quotes and exposes Studio prompts", async () => {
+  const api = stubApi({
+    "POST /api/v1/files/import": () => envelope({ fileId: "fil_1", uri: "sparkray://f/fil_1", bytes: 30, status: "ready", contentType: "image/png" }),
+    "POST /api/v1/jobs/quote": ({ body }) => envelope(body?.model === "bad" ? {} : { amountUsd: body?.model === "a" ? "10" : "2", unit: "per_image" }),
+  });
+  const { client, close } = await connectMcp({ client: api.client, mode: "hosted", stateSecret: STATE_SECRET });
+  try {
+    const run = (url: string) => client.callTool({ name: "sparkray_file_import", arguments: { url } });
+    for (const url of ["http://example.com/a", "https://localhost/a", "https://127.0.0.1/a", "https://user@example.com/a", "https://example.com/a#x", "file:///tmp/x"])
+      assert.equal((await run(url)).isError, true);
+    assert.equal(api.seen.length, 0);
+    assert.equal((await run("https://example.com/a.png")).isError, undefined);
+    assert.deepEqual(api.seen[0]?.body, { url: "https://example.com/a.png" });
+    const result = await client.callTool({ name: "sparkray_quotes_compare", arguments: { models: ["a", "bad", "b"], input: { prompt: "snow" } } });
+    assert.match(JSON.stringify(result.content), /Model \| USD \| Unit/);
+    const rows = (result.structuredContent as { result: { model: string; error?: string }[] }).result;
+    assert.deepEqual(rows.map(row => row.model), ["b", "a", "bad"]);
+    assert.ok(rows[2]?.error);
+    assert.equal(api.seen.filter(call => call.path === "/api/v1/jobs/quote").length, 3);
+    const prompts = await client.listPrompts();
+    assert.equal(prompts.prompts.length, 5);
+    for (const { name } of prompts.prompts) {
+      const prompt = await client.getPrompt({ name, arguments: { goal: "snow" } });
+      assert.match(JSON.stringify(prompt.messages), /sparkray_task_quote/);
+    }
+    assert.equal(api.seen.length, 4);
+  } finally { await close(); }
+});
+
+void test("hosted tools enforce scope and model count before calling the API", async () => {
+  const api = stubApi({});
+  const read = await connectMcp({ client: api.client, mode: "hosted", capabilities: ["read_assets"], stateSecret: STATE_SECRET });
+  try {
+    const { tools } = await read.client.listTools();
+    assert.equal(tools.some(tool => ["sparkray_file_import", "sparkray_quotes_compare"].includes(tool.name)), false);
+  } finally { await read.close(); }
+  const run = await connectMcp({ client: api.client, mode: "hosted", capabilities: ["run_models"], stateSecret: STATE_SECRET });
+  try {
+    for (const count of [1,9]) {
+      const result = await run.client.callTool({name:"sparkray_quotes_compare",arguments:{models:Array(count).fill("a"), input:{}}});
+      assert.equal(result.isError,true);
+    }
+    assert.equal(api.seen.length,0);
+  } finally { await run.close(); }
 });

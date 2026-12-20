@@ -25,7 +25,7 @@ void test("stdio entrypoint negotiates modern MCP through a real child process",
   try {
     await client.connect(transport());
     const tools = await client.listTools();
-    assert.equal(tools.tools.length, 23);
+    assert.equal(tools.tools.length, 25);
     assert.ok(tools.tools.some((tool) => tool.name === "sparkray_usage_get"));
     assert.ok(tools.tools.some((tool) => tool.name === "sparkray_tasks_list"));
     const result = await client.callTool({
