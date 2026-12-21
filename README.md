@@ -1,5 +1,7 @@
 # SparkRay MCP server
 
+[![SparkRay MCP server](https://glama.ai/mcp/servers/sparkray-ai/sparkray-mcp/badge)](https://glama.ai/mcp/servers/sparkray-ai/sparkray-mcp)
+
 `@sparkray/mcp` is the official [Model Context Protocol](https://modelcontextprotocol.io) server for
 [SparkRay](https://sparkray.ai). It lets an AI client such as Claude Code, Cursor or Cline browse the
 live SparkRay model catalog, get a free USD quote for an exact request, run image, video, audio and
@@ -7,10 +9,16 @@ text tasks after an explicit approval, and collect the results.
 
 It can run either via the **hosted Streamable HTTP endpoint** (`https://mcp.sparkray.ai/mcp`, with
 OAuth 2.1 auto-discovery or a direct `sk-sr-…` API key) or on your own computer as a local stdio
-process started by the client. SparkRay bills paid tasks directly in USD, pay-as-you-go.
+process via `npx --yes --package=@sparkray/mcp sparkray-mcp`. SparkRay bills paid tasks directly in
+USD, pay-as-you-go.
 
-> **Status:** not yet published to npm. Install it from source as shown below. The package
-> `@sparkray/sdk` it builds on is not on npm either, so both repositories are cloned side by side.
+## Glama MCP directory
+
+SparkRay MCP is indexed on [Glama](https://glama.ai/mcp/servers/sparkray-ai/sparkray-mcp), where you
+can:
+
+- browse the server's tools and check its quality score;
+- inspect the schema and test the server online using [MCP Inspector](https://glama.ai/mcp/inspector).
 
 ## Hosted remote MCP (`https://mcp.sparkray.ai/mcp`)
 
@@ -36,6 +44,14 @@ on the hosted server; pass public HTTPS media URLs or saved `sparkray://a/<id>` 
   special permission; quoting and creating tasks need `run_models`; reading tasks `read_tasks`;
   balance `read_balance`; usage `read_usage`; purging `purge_tasks`; the asset library
   `read_assets` / `manage_assets`.
+
+## Quick install (`npx`)
+
+`@sparkray/mcp` is published on npm (`@sparkray/mcp`). Run it directly without cloning:
+
+```bash
+npx --yes --package=@sparkray/mcp sparkray-mcp
+```
 
 ## Install from source
 
