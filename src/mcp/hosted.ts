@@ -12,12 +12,38 @@ import { SparkRayClient } from "@sparkray/sdk";
 import { MCP_VERSION } from "../generated/package-version.js";
 import { isMainModule } from "../runtime/entrypoint.js";
 import { relaunchWithEnvProxy, shouldRelaunchWithEnvProxy } from "../runtime/env-proxy.js";
+import {
+  authCacheKey,
+  BoundedSingleflightCache,
+  cancelResponseBody,
+  createCatalogReadCache,
+  DEFAULT_AUTH_CACHE_MAX_ENTRIES,
+  DEFAULT_MAX_RATE_LIMIT_BUCKETS,
+  FixedWindowLimiter,
+  parseAuthCacheTtlMs,
+  parseAuthNegativeCacheTtlMs,
+  parseCatalogCacheTtlMs,
+} from "./cache.js";
 import { resolveUpstreamUrls } from "./http.js";
 import {
   createSparkRayMcpFactory,
   type HostedSpendConfirmationClient,
   type SparkRayMcpFactoryOptions,
 } from "./server.js";
+
+export {
+  authCacheKey,
+  BoundedSingleflightCache,
+  FixedWindowLimiter,
+  parseAuthCacheTtlMs,
+  parseAuthNegativeCacheTtlMs,
+  parseCatalogCacheTtlMs,
+} from "./cache.js";
+
+const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 65_000;
+const DEFAULT_HEADERS_TIMEOUT_MS = 66_000;
+const DEFAULT_DRAIN_DELAY_MS = 2_000;
+const MAX_DRAIN_DELAY_MS = 30_000;
 
 const MAX_MCP_BODY_BYTES = 2 * 1_024 * 1_024;
 const DEFAULT_CONNECTION_RATE_LIMIT_PER_MINUTE = 120;
@@ -96,6 +122,18 @@ export interface SparkRayMcpHostedOptions {
   internalFetch?: typeof fetch;
   /** Optional fetch implementation for optional thumbnail previews (for tests). */
   thumbnailFetch?: typeof fetch;
+  /** Positive auth cache TTL in ms (clamped to 15-30s when positive; 0 disables in tests; default 20s). */
+  authCacheTtlMs?: number;
+  /** Negative auth cache TTL in ms for 401/403/inactive responses (clamped to <= 3s; default 3s). */
+  authCacheNegativeTtlMs?: number;
+  /** Maximum entries retained in the bounded auth LRU cache (default 10_000). */
+  authCacheMaxEntries?: number;
+  /** Catalog read cache TTL in ms for models_list / model_get (default 60s; 0 disables). */
+  catalogCacheTtlMs?: number;
+  /** Maximum buckets retained per FixedWindowLimiter (default 10_000). */
+  rateLimitMaxEntries?: number;
+  /** Optional clock for deterministic cache/limiter testing (default Date.now). */
+  clock?: () => number;
   /** Optional error hook; must never receive raw OAuth tokens or API keys. */
   onError?: (error: Error) => void;
 }
@@ -104,6 +142,8 @@ export interface SparkRayMcpHostedHandle {
   server: Server;
   url: string;
   resourceMetadataUrl: string;
+  /** Immediately mark /healthz as draining (503) before graceful server shutdown. */
+  beginDrain: () => void;
   close: () => Promise<void>;
 }
 
@@ -128,41 +168,25 @@ interface IntrospectIdentity {
 
 class RequestBodyTooLargeError extends Error {}
 
-class FixedWindowLimiter {
-  private readonly buckets = new Map<string, { count: number; resetAt: number }>();
+type IntrospectResult =
+  | { kind: "ok"; identity: IntrospectIdentity }
+  | { kind: "disabled" }
+  | { kind: "expired" }
+  | { kind: "revoked" }
+  | { kind: "unauthorized" }
+  | { kind: "upstream_error" };
 
-  constructor(
-    private readonly defaultLimit: number,
-    private readonly windowMs: number,
-  ) {}
+type DirectKeyVerifyResult = "ok" | "unauthorized" | "forbidden" | "upstream_error";
 
-  allow(
-    key: string,
-    overrideLimit?: number,
-    now = Date.now(),
-  ): { allowed: boolean; retryAfterSeconds: number } {
-    const limit =
-      overrideLimit !== undefined && overrideLimit > 0 ? overrideLimit : this.defaultLimit;
-    if (limit <= 0) return { allowed: true, retryAfterSeconds: 0 };
-    if (this.buckets.size > 10_000) {
-      for (const [bucketKey, bucket] of this.buckets) {
-        if (bucket.resetAt <= now) this.buckets.delete(bucketKey);
-      }
-    }
-    const current = this.buckets.get(key);
-    if (!current || current.resetAt <= now) {
-      this.buckets.set(key, { count: 1, resetAt: now + this.windowMs });
-      return { allowed: true, retryAfterSeconds: 0 };
-    }
-    if (current.count >= limit) {
-      return {
-        allowed: false,
-        retryAfterSeconds: Math.max(1, Math.ceil((current.resetAt - now) / 1_000)),
-      };
-    }
-    current.count += 1;
-    return { allowed: true, retryAfterSeconds: 0 };
-  }
+type AuthCacheValue =
+  | { mode: "oauth"; result: IntrospectResult }
+  | { mode: "api_key"; result: DirectKeyVerifyResult };
+
+function parseDrainDelayMs(raw: number | string | undefined): number {
+  if (raw === undefined || raw === "") return DEFAULT_DRAIN_DELAY_MS;
+  const parsed = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_DRAIN_DELAY_MS;
+  return Math.min(MAX_DRAIN_DELAY_MS, Math.floor(parsed));
 }
 
 function isLoopbackHost(host: string): boolean {
@@ -563,10 +587,18 @@ function createSpendConfirmationClient(params: {
           signal: input.signal ?? AbortSignal.timeout(INTROSPECT_TIMEOUT_MS),
         },
       );
-      const raw = (await response.json().catch(() => ({}))) as {
-        msg?: string;
-        error?: string;
-      };
+      let bodyConsumed = false;
+      let raw: { msg?: string; error?: string };
+      try {
+        raw = (await response.json()) as { msg?: string; error?: string };
+        bodyConsumed = true;
+      } catch {
+        raw = {};
+      } finally {
+        if (!bodyConsumed) {
+          await cancelResponseBody(response);
+        }
+      }
       const body = unwrapInternalData<{
         confirmationId?: string;
         confirmUrl?: string;
@@ -598,10 +630,18 @@ function createSpendConfirmationClient(params: {
           signal: input.signal ?? AbortSignal.timeout(INTROSPECT_TIMEOUT_MS),
         },
       );
-      const raw = (await response.json().catch(() => ({}))) as {
-        msg?: string;
-        error?: string;
-      };
+      let bodyConsumed = false;
+      let raw: { msg?: string; error?: string };
+      try {
+        raw = (await response.json()) as { msg?: string; error?: string };
+        bodyConsumed = true;
+      } catch {
+        raw = {};
+      } finally {
+        if (!bodyConsumed) {
+          await cancelResponseBody(response);
+        }
+      }
       const body = unwrapInternalData<{
         consumed?: boolean;
         confirmationId?: string;
@@ -784,12 +824,44 @@ export async function startHostedHttpServer(
     trustedCidrs: rawTrustedCidrs.map(parseCidr),
   };
 
+  const clock = options.clock ?? Date.now;
+  const rateLimitMaxEntries = options.rateLimitMaxEntries ?? DEFAULT_MAX_RATE_LIMIT_BUCKETS;
+  const authCacheTtlMs =
+    options.authCacheTtlMs !== undefined
+      ? options.authCacheTtlMs <= 0
+        ? 0
+        : parseAuthCacheTtlMs(options.authCacheTtlMs)
+      : parseAuthCacheTtlMs(process.env.SPARKRAY_MCP_AUTH_CACHE_TTL_MS);
+  const authNegativeTtlMs =
+    options.authCacheNegativeTtlMs !== undefined
+      ? parseAuthNegativeCacheTtlMs(options.authCacheNegativeTtlMs)
+      : parseAuthNegativeCacheTtlMs(process.env.SPARKRAY_MCP_AUTH_NEGATIVE_CACHE_TTL_MS);
+  const authCacheMaxEntries = options.authCacheMaxEntries ?? DEFAULT_AUTH_CACHE_MAX_ENTRIES;
+  const authCache = new BoundedSingleflightCache<AuthCacheValue>({
+    maxEntries: authCacheTtlMs > 0 ? authCacheMaxEntries : 0,
+    clock,
+  });
+
+  const catalogCacheTtlMs =
+    options.catalogCacheTtlMs !== undefined
+      ? parseCatalogCacheTtlMs(options.catalogCacheTtlMs)
+      : parseCatalogCacheTtlMs(process.env.SPARKRAY_MCP_CATALOG_CACHE_TTL_MS);
+  const catalogCache = catalogCacheTtlMs > 0 ? createCatalogReadCache({ clock }) : undefined;
+
   // Authenticated traffic is limited strictly per connection or API key so users behind shared
   // egress IPs never share one bucket. Unauthenticated missing-token and invalid-token floods use
   // separate per-IP buckets, while expired/revoked OAuth tokens always get 401 first.
-  const unauthIpLimiter = new FixedWindowLimiter(unauthRateLimitPerMin, 60_000);
-  const invalidTokenIpLimiter = new FixedWindowLimiter(unauthRateLimitPerMin, 60_000);
-  const connLimiter = new FixedWindowLimiter(connRateLimitPerMin, 60_000);
+  const unauthIpLimiter = new FixedWindowLimiter(
+    unauthRateLimitPerMin,
+    60_000,
+    rateLimitMaxEntries,
+  );
+  const invalidTokenIpLimiter = new FixedWindowLimiter(
+    unauthRateLimitPerMin,
+    60_000,
+    rateLimitMaxEntries,
+  );
+  const connLimiter = new FixedWindowLimiter(connRateLimitPerMin, 60_000, rateLimitMaxEntries);
 
   const defaultThresholdUsd =
     options.highCostConfirmThresholdUsd ??
@@ -802,16 +874,7 @@ export async function startHostedHttpServer(
     options.inlineImageThumbnails ?? process.env.SPARKRAY_MCP_INLINE_IMAGE_THUMBNAILS === "true";
   const onError = options.onError ?? ((error: Error) => console.error(error.message));
 
-  async function introspectToken(
-    accessToken: string,
-  ): Promise<
-    | { kind: "ok"; identity: IntrospectIdentity }
-    | { kind: "disabled" }
-    | { kind: "expired" }
-    | { kind: "revoked" }
-    | { kind: "unauthorized" }
-    | { kind: "upstream_error" }
-  > {
+  async function introspectTokenUncached(accessToken: string): Promise<IntrospectResult> {
     let response: Response;
     try {
       response = await baseFetch(`${serviceBaseUrl}/internal/v1/mcp/introspect`, {
@@ -830,41 +893,80 @@ export async function startHostedHttpServer(
     } catch {
       return { kind: "upstream_error" };
     }
-    if (response.status === 404) return { kind: "disabled" };
-    if (response.status === 401 || response.status === 403) return { kind: "unauthorized" };
-    if (!response.ok) return { kind: "upstream_error" };
-
-    let identity: IntrospectIdentity | undefined;
+    let bodyConsumed = false;
     try {
-      identity = unwrapInternalData<IntrospectIdentity>(await response.json());
-    } catch {
-      return { kind: "upstream_error" };
+      if (response.status === 404) return { kind: "disabled" };
+      if (response.status === 401 || response.status === 403) return { kind: "unauthorized" };
+      if (!response.ok) return { kind: "upstream_error" };
+
+      let identity: IntrospectIdentity | undefined;
+      try {
+        identity = unwrapInternalData<IntrospectIdentity>(await response.json());
+        bodyConsumed = true;
+      } catch {
+        return { kind: "upstream_error" };
+      }
+      if (!identity || identity.active !== true) {
+        if (identity?.inactiveReason === "expired") return { kind: "expired" };
+        if (identity?.inactiveReason === "revoked") return { kind: "revoked" };
+        return { kind: "unauthorized" };
+      }
+      // Fail-closed audience and issuer verification inside the MCP resource server itself.
+      if (
+        identity.aud !== canonicalResourceUri ||
+        identity.iss !== canonicalIssuer ||
+        !identity.userId ||
+        !identity.connectionId ||
+        !identity.connectorKeyId
+      ) {
+        return { kind: "unauthorized" };
+      }
+      return { kind: "ok", identity };
+    } finally {
+      if (!bodyConsumed) {
+        await cancelResponseBody(response);
+      }
     }
-    if (!identity || identity.active !== true) {
-      if (identity?.inactiveReason === "expired") return { kind: "expired" };
-      if (identity?.inactiveReason === "revoked") return { kind: "revoked" };
-      return { kind: "unauthorized" };
-    }
-    // Fail-closed audience and issuer verification inside the MCP resource server itself.
-    if (
-      identity.aud !== canonicalResourceUri ||
-      identity.iss !== canonicalIssuer ||
-      !identity.userId ||
-      !identity.connectionId ||
-      !identity.connectorKeyId
-    ) {
-      return { kind: "unauthorized" };
-    }
-    return { kind: "ok", identity };
+  }
+
+  async function introspectToken(
+    accessToken: string,
+    clientIp: string,
+  ): Promise<IntrospectResult> {
+    const cacheKey = authCacheKey("oauth", accessToken, clientIp);
+    const cached = await authCache.getOrLoad(
+      cacheKey,
+      async () => ({ mode: "oauth", result: await introspectTokenUncached(accessToken) }),
+      (entry, now) => {
+        if (entry.mode !== "oauth" || authCacheTtlMs <= 0) return 0;
+        const result = entry.result;
+        if (result.kind === "ok") {
+          const exp = result.identity.exp;
+          if (typeof exp === "number" && Number.isFinite(exp)) {
+            const remainingMs = exp * 1_000 - now;
+            return remainingMs > 0 ? Math.min(authCacheTtlMs, remainingMs) : 0;
+          }
+          return authCacheTtlMs;
+        }
+        if (
+          result.kind === "unauthorized" ||
+          result.kind === "expired" ||
+          result.kind === "revoked"
+        ) {
+          return authNegativeTtlMs;
+        }
+        // Never cache 5xx/network errors or 404 disabled state.
+        return 0;
+      },
+    );
+    return cached.mode === "oauth" ? cached.result : { kind: "upstream_error" };
   }
 
   /**
    * Dual-mode direct API key check (`sk-sr-...`): verifies the key against GET /v1/models
    * (zero capabilities required, validates key hash, revocation, expiry, IP allowlist, account).
    */
-  async function verifyDirectApiKey(
-    apiKey: string,
-  ): Promise<"ok" | "unauthorized" | "forbidden" | "upstream_error"> {
+  async function verifyDirectApiKeyUncached(apiKey: string): Promise<DirectKeyVerifyResult> {
     let response: Response;
     try {
       response = await baseFetch(`${serviceBaseUrl}/v1/models`, {
@@ -881,17 +983,45 @@ export async function startHostedHttpServer(
     } catch {
       return "upstream_error";
     }
-    if (response.ok) return "ok";
-    if (response.status === 401) return "unauthorized";
-    if (response.status === 403) return "forbidden";
-    return "upstream_error";
+    try {
+      if (response.ok) return "ok";
+      if (response.status === 401) return "unauthorized";
+      if (response.status === 403) return "forbidden";
+      return "upstream_error";
+    } finally {
+      await cancelResponseBody(response);
+    }
   }
 
+  async function verifyDirectApiKey(
+    apiKey: string,
+    clientIp: string,
+  ): Promise<DirectKeyVerifyResult> {
+    const cacheKey = authCacheKey("api_key", apiKey, clientIp);
+    const cached = await authCache.getOrLoad(
+      cacheKey,
+      async () => ({ mode: "api_key", result: await verifyDirectApiKeyUncached(apiKey) }),
+      (entry) => {
+        if (entry.mode !== "api_key" || authCacheTtlMs <= 0) return 0;
+        if (entry.result === "ok") return authCacheTtlMs;
+        if (entry.result === "unauthorized" || entry.result === "forbidden") {
+          return authNegativeTtlMs;
+        }
+        // Never cache 5xx/network errors.
+        return 0;
+      },
+    );
+    return cached.mode === "api_key" ? cached.result : "upstream_error";
+  }
+
+  let draining = false;
+
   const server = createServer({
-    // Keep server-side requestTimeout above maxWaitSeconds (<= 240s) so long task_wait calls complete cleanly.
-    requestTimeout: (maxWaitSeconds + 30) * 1_000,
-    headersTimeout: 15_000,
-    keepAliveTimeout: 5_000,
+    // Keep server-side requestTimeout above maxWaitSeconds (<= 240s) and above headersTimeout;
+    // keepAliveTimeout > Fly Proxy idle timeout (~60s) prevents premature ECONNRESET 502s.
+    requestTimeout: Math.max((maxWaitSeconds + 30) * 1_000, 70_000),
+    headersTimeout: DEFAULT_HEADERS_TIMEOUT_MS,
+    keepAliveTimeout: DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
   });
 
   server.on("request", (request, response) => {
@@ -910,6 +1040,15 @@ export async function startHostedHttpServer(
       }
 
       if (pathname === "/healthz" && request.method === "GET") {
+        if (draining) {
+          sendJson(response, 503, {
+            ok: false,
+            draining: true,
+            service: "sparkray-mcp",
+            mode: "hosted",
+          });
+          return;
+        }
         sendJson(response, 200, { ok: true, service: "sparkray-mcp", mode: "hosted" });
         return;
       }
@@ -978,7 +1117,7 @@ export async function startHostedHttpServer(
       const clientIp = extractClientIp(request, cfOriginPolicy);
       const accessToken = extractBearerToken(request.headers.authorization);
       if (!accessToken) {
-        const ipGate = unauthIpLimiter.allow(clientIp);
+        const ipGate = unauthIpLimiter.allow(clientIp, undefined, clock());
         if (!ipGate.allowed) {
           sendJson(
             response,
@@ -1003,7 +1142,7 @@ export async function startHostedHttpServer(
 
       if (accessToken.startsWith(DIRECT_API_KEY_PREFIX)) {
         // Dual-mode auth: direct SparkRay API key (`sk-sr-...`) verified against api.sparkray.ai.
-        const verified = await verifyDirectApiKey(accessToken);
+        const verified = await verifyDirectApiKey(accessToken, clientIp);
         if (verified === "upstream_error") {
           sendJson(response, 503, { error: "temporarily_unavailable" });
           return;
@@ -1016,7 +1155,7 @@ export async function startHostedHttpServer(
           return;
         }
         if (verified !== "ok") {
-          const ipGate = invalidTokenIpLimiter.allow(clientIp);
+          const ipGate = invalidTokenIpLimiter.allow(clientIp, undefined, clock());
           if (!ipGate.allowed) {
             sendJson(
               response,
@@ -1041,6 +1180,7 @@ export async function startHostedHttpServer(
         const keyGate = connLimiter.allow(
           `apikey:${keyHash}`,
           rateLimitExplicitlyDisabled ? 0 : connRateLimitPerMin,
+          clock(),
         );
         if (!keyGate.allowed) {
           sendJson(
@@ -1073,13 +1213,16 @@ export async function startHostedHttpServer(
           maxWaitSeconds,
           progressHeartbeatMs,
           inlineImageThumbnails,
+          ...(catalogCache
+            ? { catalogCache, catalogCacheTtlMs, catalogBaseUrl: apiBaseUrl }
+            : {}),
           ...(options.thumbnailFetch ? { thumbnailFetch: options.thumbnailFetch } : {}),
           onError,
         };
       } else {
         // OAuth 2.1 Bearer access token verified via /internal/v1/mcp/introspect.
         // Authenticate before rate limiting so expired / revoked tokens always get 401 ahead of 429.
-        const introspected = await introspectToken(accessToken);
+        const introspected = await introspectToken(accessToken, clientIp);
         if (introspected.kind === "disabled") {
           sendJson(response, 404, { error: "not found" });
           return;
@@ -1100,7 +1243,7 @@ export async function startHostedHttpServer(
           return;
         }
         if (introspected.kind !== "ok") {
-          const ipGate = invalidTokenIpLimiter.allow(clientIp);
+          const ipGate = invalidTokenIpLimiter.allow(clientIp, undefined, clock());
           if (!ipGate.allowed) {
             sendJson(
               response,
@@ -1125,7 +1268,7 @@ export async function startHostedHttpServer(
         const effectiveConnLimit = rateLimitExplicitlyDisabled
           ? 0
           : (identity.rateLimitPerMinute ?? connRateLimitPerMin);
-        const connGate = connLimiter.allow(identity.connectionId!, effectiveConnLimit);
+        const connGate = connLimiter.allow(identity.connectionId!, effectiveConnLimit, clock());
         if (!connGate.allowed) {
           sendJson(
             response,
@@ -1173,6 +1316,9 @@ export async function startHostedHttpServer(
           maxWaitSeconds,
           progressHeartbeatMs,
           inlineImageThumbnails,
+          ...(catalogCache
+            ? { catalogCache, catalogCacheTtlMs, catalogBaseUrl: apiBaseUrl }
+            : {}),
           ...(options.thumbnailFetch ? { thumbnailFetch: options.thumbnailFetch } : {}),
           onError,
         };
@@ -1249,22 +1395,81 @@ export async function startHostedHttpServer(
     server,
     url: `http://${displayHost}:${address.port}${boundPath}`,
     resourceMetadataUrl,
+    beginDrain: () => {
+      draining = true;
+    },
     close: async () => {
+      draining = true;
       await new Promise<void>((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
+        server.closeIdleConnections?.();
       });
     },
+  };
+}
+
+export interface GracefulShutdownOptions {
+  /** Signal emitter (defaults to `process`). */
+  signals?: Pick<NodeJS.Process, "on" | "off">;
+  /** Milliseconds to keep /healthz serving 503 on SIGTERM before calling handle.close(). */
+  drainDelayMs?: number;
+  onError?: (error: unknown) => void;
+}
+
+/**
+ * Registers SIGINT / SIGTERM handlers that immediately flip `/healthz` to 503 draining
+ * before closing the HTTP server gracefully.
+ */
+export function installGracefulShutdown(
+  handle: Pick<SparkRayMcpHostedHandle, "beginDrain" | "close">,
+  options: GracefulShutdownOptions = {},
+): () => void {
+  const emitter = options.signals ?? process;
+  const drainDelayMs =
+    options.drainDelayMs !== undefined
+      ? parseDrainDelayMs(options.drainDelayMs)
+      : parseDrainDelayMs(process.env.SPARKRAY_MCP_DRAIN_DELAY_MS);
+  const reportError =
+    options.onError ??
+    ((error: unknown) => {
+      console.error(error instanceof Error ? error.message : "failed to close hosted MCP server");
+    });
+
+  let shuttingDown = false;
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const trigger = (signal: "SIGINT" | "SIGTERM"): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    handle.beginDrain();
+    const finish = (): void => {
+      void handle.close().catch(reportError);
+    };
+    if (signal === "SIGTERM" && drainDelayMs > 0) {
+      drainTimer = setTimeout(finish, drainDelayMs);
+      drainTimer.unref();
+    } else {
+      finish();
+    }
+  };
+
+  const onSigint = (): void => trigger("SIGINT");
+  const onSigterm = (): void => trigger("SIGTERM");
+  emitter.on("SIGINT", onSigint);
+  emitter.on("SIGTERM", onSigterm);
+
+  return () => {
+    if (drainTimer !== undefined) {
+      clearTimeout(drainTimer);
+      drainTimer = undefined;
+    }
+    emitter.off("SIGINT", onSigint);
+    emitter.off("SIGTERM", onSigterm);
   };
 }
 
 if (isMainModule(import.meta.url)) {
   if (shouldRelaunchWithEnvProxy()) await relaunchWithEnvProxy();
   const handle = await startHostedHttpServer();
-  const close = (): void => {
-    void handle.close().catch((error: unknown) => {
-      console.error(error instanceof Error ? error.message : "failed to close hosted MCP server");
-    });
-  };
-  process.once("SIGINT", close);
-  process.once("SIGTERM", close);
+  installGracefulShutdown(handle);
 }

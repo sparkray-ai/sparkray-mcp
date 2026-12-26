@@ -16,6 +16,8 @@ import { relaunchWithEnvProxy, shouldRelaunchWithEnvProxy } from "../runtime/env
 import { createSparkRayMcpFactory, type SparkRayMcpFactoryOptions } from "./server.js";
 
 const MAX_MCP_BODY_BYTES = 2 * 1_024 * 1_024;
+const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 65_000;
+const DEFAULT_HEADERS_TIMEOUT_MS = 66_000;
 
 export interface SparkRayMcpHttpOptions extends Omit<SparkRayMcpFactoryOptions, "client"> {
   host?: string;
@@ -32,6 +34,8 @@ export interface SparkRayMcpHttpOptions extends Omit<SparkRayMcpFactoryOptions, 
 export interface SparkRayMcpHttpHandle {
   server: Server;
   url: string;
+  /** Immediately mark /healthz as draining (503) before graceful server shutdown. */
+  beginDrain: () => void;
   close: () => Promise<void>;
 }
 
@@ -180,16 +184,33 @@ export async function startHttpServer(
     validateOrigin = localhostOriginValidation();
   }
 
+  let draining = false;
+
   const server = createServer({
     requestTimeout: 120_000,
-    headersTimeout: 15_000,
-    keepAliveTimeout: 5_000,
+    headersTimeout: DEFAULT_HEADERS_TIMEOUT_MS,
+    keepAliveTimeout: DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
   });
 
   server.on("request", (request, response) => {
     void (async () => {
       const pathname = new URL(request.url ?? "/", "http://localhost").pathname;
       if (pathname === "/healthz" && request.method === "GET") {
+        if (draining) {
+          response.writeHead(503, {
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store",
+          });
+          response.end(
+            JSON.stringify({
+              ok: false,
+              draining: true,
+              service: "sparkray-mcp",
+              mode: remoteMode ? "remote" : "local",
+            }),
+          );
+          return;
+        }
         response.writeHead(200, {
           "Content-Type": "application/json",
           "Cache-Control": "no-store",
@@ -330,10 +351,15 @@ export async function startHttpServer(
   return {
     server,
     url: `http://${displayHost}:${address.port}/mcp`,
+    beginDrain: () => {
+      draining = true;
+    },
     close: async () => {
+      draining = true;
       if (localHandler) await localHandler.close();
       await new Promise<void>((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
+        server.closeIdleConnections?.();
       });
     },
   };
@@ -345,6 +371,7 @@ if (isMainModule(import.meta.url)) {
   const handle = await startHttpServer();
   console.error(`SparkRay MCP HTTP listening at ${handle.url}`);
   const close = (): void => {
+    handle.beginDrain();
     void handle.close().catch((error: unknown) => {
       console.error(error instanceof Error ? error.message : "failed to close MCP HTTP server");
     });

@@ -58,6 +58,13 @@ import {
   type TaskRecord,
 } from "@sparkray/sdk";
 
+import {
+  cancelResponseBody,
+  catalogCacheKey,
+  DEFAULT_CATALOG_CACHE_TTL_MS,
+  hashPrincipal,
+  type CatalogReadCache,
+} from "./cache.js";
 import { expandHomePath, splitUploadRoots } from "./upload-paths.js";
 import { inferUploadContentType, UPLOAD_CONTENT_TYPES } from "./upload-types.js";
 
@@ -108,13 +115,13 @@ const probeSchema = z
     ok: z
       .boolean()
       .describe(
-        "Whether this one probe answered 2xx. On /readyz this is false on the public surface by design; read `operational` for the verdict.",
+        "Whether this one probe answered 2xx. On /readyz, api.sparkray.ai returns 200 when ready or 503 when not ready, while deployments that omit public /readyz may answer 404 (making ok false without indicating an outage); read `operational` for the verdict.",
       ),
     status: z
       .number()
       .int()
       .describe(
-        "HTTP status of this probe. A 404 on /readyz means this deployment exposes no readiness probe here — readiness reveals database and Redis state, so the server registers it only on the admin process. That is not a fault; a real not-ready answer is 503. A 403 or 451 on either probe is a rejection of where the request came from (proxy, gateway, or an unserved region), not a service outage — say so rather than reporting an incident.",
+        "HTTP status of this probe. On api.sparkray.ai, /readyz is publicly exposed and returns 200 when ready or 503 when not ready. A 404 on /readyz means that deployment exposes no public readiness probe (for example, registering readiness only on an admin process) and is not a fault; a real not-ready answer is 503. A 403 or 451 on either probe is a rejection of where the request came from (proxy, gateway, or an unserved region), not a service outage — say so rather than reporting an incident.",
       ),
     body: z.string(),
     error: z.string().optional(),
@@ -125,7 +132,7 @@ const serviceStatusSchema = z
     operational: z
       .boolean()
       .describe(
-        "The verdict: is the service usable. Derived from /healthz plus /readyz, where a 404 on /readyz counts as 'no such probe here' rather than a failure. Report this field; do not conclude anything from readiness.ok alone.",
+        "The verdict: is the service usable. Derived from /healthz plus /readyz (200 ready, 503 not ready), where a 404 on /readyz counts as 'no such probe here' rather than a failure. Report this field; do not conclude anything from readiness.ok alone.",
       ),
     health: probeSchema,
     readiness: probeSchema,
@@ -489,6 +496,436 @@ const confirmationTokenStateSchema = z.object({
 });
 type ConfirmationTokenState = z.infer<typeof confirmationTokenStateSchema>;
 
+/* Hoisted tool input/output/prompt schemas constructed once at module load so per-request
+   McpServer registration never rebuilds Zod v4 schemas on every JSON-RPC call. */
+const assetIdSchema = z
+  .string()
+  .min(1)
+  .describe("The asset id (ast_…) or its sparkray://a/<id> reference; both are accepted.");
+
+const docsSearchInputSchema = z.object({
+  query: z.string().default(""),
+  limit: z.number().int().min(1).max(25).default(10),
+});
+
+const modelsListInputSchema = z.object({
+  modality: z.enum(["image", "video", "audio", "text"]).optional(),
+  provider: z.string().optional(),
+  task: z.string().optional(),
+  search: z.string().optional(),
+  includeSchema: z.boolean().default(false),
+  includeExamples: z.boolean().default(false),
+});
+
+const modelGetInputSchema = z.object({ model: z.string().min(1) });
+
+const usageGetInputSchema = z
+  .object({
+    from: z.iso.date().optional().describe("Inclusive UTC date, YYYY-MM-DD."),
+    to: z.iso.date().optional().describe("Inclusive UTC date, YYYY-MM-DD."),
+    model: z.string().min(1).optional(),
+    state: z.string().min(1).optional(),
+  })
+  .strict();
+
+const tasksListInputSchema = z
+  .object({
+    from: z.string().min(1).optional(),
+    to: z.string().min(1).optional(),
+    state: taskStateFilterSchema.optional(),
+    model: z.string().min(1).optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+    cursor: z.string().min(1).optional(),
+  })
+  .strict();
+
+const taskGetInputSchema = z.object({ taskId: z.string().min(1) });
+
+const taskWaitInputSchemas = new Map<
+  number,
+  ReturnType<typeof buildTaskWaitInputSchema>
+>();
+
+function buildTaskWaitInputSchema(maxWaitSeconds: number) {
+  return z.object({
+    taskId: z.string().min(1),
+    intervalSeconds: z
+      .number()
+      .int()
+      .min(1)
+      .max(60)
+      .optional()
+      .describe("Fixed polling interval in seconds. Omit to use the adaptive backoff."),
+    timeoutSeconds: z.number().int().min(1).max(maxWaitSeconds).default(60),
+  });
+}
+
+function getTaskWaitInputSchema(maxWaitSeconds: number) {
+  let schema = taskWaitInputSchemas.get(maxWaitSeconds);
+  if (schema === undefined) {
+    schema = buildTaskWaitInputSchema(maxWaitSeconds);
+    taskWaitInputSchemas.set(maxWaitSeconds, schema);
+  }
+  return schema;
+}
+
+// Pre-warm the two default wait caps (hosted=200s, local=300s) once at module load.
+getTaskWaitInputSchema(200);
+getTaskWaitInputSchema(300);
+
+const fileImportInputSchema = z.strictObject({
+  url: z
+    .string()
+    .url()
+    .max(8192)
+    .refine((value) => {
+      if (!/^https:\/\/[^/@]+\//i.test(value) || /[\s\\#]/.test(value)) return false;
+      try {
+        const url = new URL(value);
+        const host = url.hostname.replace(/\.$/, "");
+        return (
+          !url.username &&
+          !url.password &&
+          !url.port &&
+          url.pathname !== "/" &&
+          /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}$/i.test(host) &&
+          !/\.(localhost|local|internal)$/i.test(host)
+        );
+      } catch {
+        return false;
+      }
+    }, "Use a direct public HTTPS file URL without credentials or fragments.")
+    .describe(
+      "Public HTTPS file URL with a DNS hostname. No IP addresses, local paths or fragments.",
+    ),
+});
+
+const quotesCompareInputSchema = z.object({
+  models: z.array(z.string().trim().min(1)).min(2).max(8).describe("Exact catalog model IDs"),
+  input: z.record(z.string(), z.unknown()).describe("Same model input for every candidate"),
+});
+
+const uploadFileInputSchema = z.object({
+  path: z
+    .string()
+    .min(1)
+    .describe("Absolute path to the file on this computer, as the user gave it."),
+  contentType: uploadContentTypeSchema
+    .optional()
+    .describe("Only when the file extension is missing or wrong; otherwise inferred."),
+});
+
+const downloadUrlCreateInputSchema = z.object({
+  taskId: z.string().min(1),
+  key: z.string().min(1).optional().describe("The output file key from outputFiles."),
+});
+
+const quoteTaskInputSchema = z.object({
+  model: z.string().min(1),
+  input: z.record(z.string(), z.unknown()),
+  maxCostUsd: maxCostUsdSchema
+    .optional()
+    .describe("Optional: also check the quote against this USD ceiling."),
+});
+
+const baseCreateTaskFields = {
+  model: z.string().min(1),
+  input: z.record(z.string(), z.unknown()),
+  maxCostUsd: maxCostUsdSchema.optional(),
+  webhookUrl: z
+    .string()
+    .min(1)
+    .optional()
+    .describe("Optional public HTTPS URL that receives task.succeeded / task.failed."),
+  idempotencyKey: idempotencyKeySchema.optional(),
+};
+
+const confirmationTokenField = z
+  .string()
+  .min(1)
+  .optional()
+  .describe(
+    "Signed confirmation token returned by a prior call when user approval is required (either in clients without form elicitation or after approving a high-cost spending confirmation on sparkray.ai). Pass it only after explicit user approval, with unchanged arguments.",
+  );
+
+const localCreateTaskInputSchema = z.object(baseCreateTaskFields);
+const hostedCreateTaskInputSchema = z.object({
+  ...baseCreateTaskFields,
+  confirmation_token: confirmationTokenField,
+});
+
+const promptEnhanceInputSchema = z
+  .object({
+    prompt: z.string().trim().min(1).max(4000),
+    taskType: z
+      .enum([
+        "character-animation",
+        "chat",
+        "image-edit",
+        "image-to-image",
+        "image-to-video",
+        "reference-to-video",
+        "text-to-image",
+        "text-to-video",
+        "video-edit",
+        "video-extend",
+      ])
+      .optional(),
+    approach: z.enum(["balanced", "expand", "tighten", "polish", "structure"]).optional(),
+    look: z
+      .enum(["cinematic", "photoreal", "anime", "illustration", "3d-render", "product-shot"])
+      .optional(),
+    model: z.string().optional(),
+    direction: z.string().max(1200).optional(),
+    language: z.enum(["same", "en"]).optional(),
+    locale: z.string().optional(),
+    idempotencyKey: idempotencyKeySchema.optional(),
+  })
+  .strict();
+
+const baseRetryTaskFields = {
+  taskId: z.string().min(1).describe("The source task to run again as a new task."),
+  maxCostUsd: maxCostUsdSchema.optional(),
+  idempotencyKey: idempotencyKeySchema.optional(),
+};
+
+const localRetryTaskInputSchema = z.object(baseRetryTaskFields);
+const hostedRetryTaskInputSchema = z.object({
+  ...baseRetryTaskFields,
+  confirmation_token: confirmationTokenField,
+});
+
+const taskPurgeInputSchema = z.object({
+  taskId: z
+    .string()
+    .min(1)
+    .describe(
+      "The exact task whose content should be deleted. Only call this for a task the user named; never sweep task history on your own initiative.",
+    ),
+});
+
+const assetsListInputSchema = z
+  .object({
+    kind: z.enum(["image", "video", "audio"]).optional(),
+    source: z
+      .enum(["task_output", "upload"])
+      .optional()
+      .describe("Only assets saved from this source."),
+    query: z
+      .string()
+      .max(120)
+      .optional()
+      .describe("Case-insensitive part of the asset name, model or tags."),
+    favorite: z
+      .boolean()
+      .optional()
+      .describe("true lists only favorites, false only assets that are not favorites."),
+    sort: z
+      .enum(["recent", "oldest", "name", "size"])
+      .optional()
+      .describe("recent (default, newest first), oldest, name (A to Z) or size (largest first)."),
+  })
+  .strict();
+
+const baseAssetSaveFields = {
+  taskId: z.string().min(1).optional(),
+  key: z
+    .string()
+    .min(1)
+    .optional()
+    .describe("With taskId: the output file key (from outputFiles)."),
+  fileId: z
+    .string()
+    .min(1)
+    .optional()
+    .describe("A committed upload: fil_… or sparkray://f/…"),
+  name: z
+    .string()
+    .min(1)
+    .max(120)
+    .optional()
+    .describe("Up to 120 characters; a path defaults to its file name."),
+  idempotencyKey: z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      "Reuse the key from an uncertain earlier attempt to replay that save. Not used with path, which uploads again on every call.",
+    ),
+};
+
+const hostedAssetSaveInputSchema = z.object(baseAssetSaveFields).strict();
+const localAssetSaveInputSchema = z
+  .object({
+    ...baseAssetSaveFields,
+    path: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("Absolute path to a file on this computer, as the user gave it."),
+    contentType: uploadContentTypeSchema
+      .optional()
+      .describe("With path: only when the file extension is missing or wrong."),
+  })
+  .strict();
+
+const assetRenameInputSchema = z
+  .object({ assetId: assetIdSchema, name: z.string().min(1).max(120) })
+  .strict();
+
+const assetDeleteInputSchema = z.object({ assetId: assetIdSchema }).strict();
+
+const charactersListInputSchema = z
+  .object({
+    assetId: assetIdSchema
+      .optional()
+      .describe("Filter the current page by this asset (ast_… or sparkray://a/<id>)."),
+    cursor: z.string().min(1).optional(),
+    limit: z.number().int().min(1).max(100).default(20),
+  })
+  .strict();
+
+const characterGetInputSchema = z
+  .object({
+    characterId: z
+      .string()
+      .min(1)
+      .max(40)
+      .describe("The character id from sparkray_characters_list."),
+  })
+  .strict();
+
+const studioPromptArgsSchema = z.object({ goal: z.string().trim().min(1) });
+const generationWorkflowPromptArgsSchema = z.object({
+  goal: z.string().min(1),
+  model: z.string().optional(),
+});
+
+const serviceStatusOutputSchema = resultOf(serviceStatusSchema);
+const docsSearchOutputSchema = resultOf(z.array(documentationEntrySchema));
+const modelListOutputSchema = resultOf(modelListSchema);
+const apiModelOutputSchema = resultOf(apiModelSchema);
+const balanceOutputSchema = resultOf(balanceSchema);
+const usageReportOutputSchema = resultOf(usageReportSchema);
+const taskListOutputSchema = resultOf(taskListSchema);
+const taskRecordOutputSchema = resultOf(taskRecordSchema);
+const uploadedFileOutputSchema = resultOf(uploadedFileSchema);
+const quotesCompareOutputSchema = resultOf(
+  z.array(
+    z.object({
+      model: z.string(),
+      usdAmount: z.string().nullable(),
+      unit: z.string().nullable(),
+      error: z.string().optional(),
+    }),
+  ),
+);
+const downloadTicketOutputSchema = resultOf(downloadTicketSchema);
+const quoteResultOutputSchema = resultOf(quoteResultSchema);
+const promptEnhanceOutputSchema = resultOf(
+  z
+    .object({
+      prompt: z.string(),
+      costUsd: z.string(),
+      taskId: z.string(),
+      settled: z.boolean(),
+      replayed: z.boolean(),
+    })
+    .passthrough(),
+);
+const createdTaskOutputSchema = resultOf(createdTaskSchema);
+const purgeTaskResultOutputSchema = resultOf(purgeTaskResultSchema);
+const assetListOutputSchema = resultOf(assetListSchema);
+const assetOutputSchema = resultOf(assetSchema);
+const assetDeletedOutputSchema = resultOf(assetDeletedSchema);
+const assetUsageOutputSchema = resultOf(assetUsageSchema);
+const characterListOutputSchema = resultOf(characterListSchema);
+const characterOutputSchema = resultOf(characterSchema);
+
+const DOCUMENTATION_INDEX_JSON = JSON.stringify(DOCUMENTATION, null, 2);
+
+const STUDIO_PROMPTS = [
+  [
+    "sparkray_cinema_shot",
+    "Plan a cinema shot",
+    "Write a director’s shot blueprint with composition, camera position and motion, lens focal length, lighting, color palette and duration. Translate it into a single feasible prompt. Keep unsupported controls in the prose.",
+  ],
+  [
+    "sparkray_multi_shot_storyboard",
+    "Build a multi-shot storyboard",
+    "Number each shot and carry wardrobe, lighting and screen direction across cuts. Quote text-to-image keyframes first. After approval, generate and review the frames. Pass each approved image into its image-to-video clip, re-quote every clip and show the stage totals before asking to spend.",
+  ],
+  [
+    "sparkray_cast_consistent_video",
+    "Keep a Cast character consistent",
+    "Use sparkray_characters_list then sparkray_character_get. Confirm the character and permission to use the likeness. Take a stable sparkray://a/ image URI from the character assets, never a preview URL or entity ID. Reuse that reference and identity description for every supported reference-to-video shot.",
+  ],
+  [
+    "sparkray_enhance_and_generate",
+    "Enhance a prompt and generate",
+    "Prompt enhancement is separately paid. Ask for approval of the rewrite cost before sparkray_prompt_enhance. Show the rewrite for review. Quote generation with the approved rewritten prompt and ask separately for generation approval.",
+  ],
+] as const;
+
+const CHARACTER_USAGE =
+  "To use a character, put the uri (sparkray://a/<id>) of its images, in the order given, into the reference image field of the model's input (sparkray_model_get shows which field), and refer to them in the prompt the way that model's page describes. " +
+  "Characters are created and edited on the web; these tools only read them.";
+
+let openApiContractLoader: () => Promise<string> = readOpenApiContract;
+let openApiContractPromise: Promise<string> | undefined;
+
+/**
+ * Memoize `readOpenApiContract()` in memory so the `sparkray://contract/openapi` resource does not
+ * re-read `openapi.yaml` from disk on every request. Resets on rejection so transient read failures
+ * do not poison the cache.
+ */
+export function readCachedOpenApiContract(): Promise<string> {
+  if (openApiContractPromise === undefined) {
+    openApiContractPromise = openApiContractLoader().catch((error: unknown) => {
+      openApiContractPromise = undefined;
+      throw error;
+    });
+  }
+  return openApiContractPromise;
+}
+
+/** Test hook to override and reset the memoized OpenAPI contract loader. */
+export function _setOpenApiContractLoaderForTests(loader?: () => Promise<string>): void {
+  openApiContractLoader = loader ?? readOpenApiContract;
+  openApiContractPromise = undefined;
+}
+
+/** Read-only reference to the hoisted tool/prompt schemas for regression testing. */
+export const _hoistedSchemasForTests = {
+  docsSearchInputSchema,
+  modelsListInputSchema,
+  modelGetInputSchema,
+  usageGetInputSchema,
+  tasksListInputSchema,
+  taskGetInputSchema,
+  getTaskWaitInputSchema,
+  fileImportInputSchema,
+  quotesCompareInputSchema,
+  uploadFileInputSchema,
+  downloadUrlCreateInputSchema,
+  quoteTaskInputSchema,
+  promptEnhanceInputSchema,
+  localCreateTaskInputSchema,
+  hostedCreateTaskInputSchema,
+  localRetryTaskInputSchema,
+  hostedRetryTaskInputSchema,
+  taskPurgeInputSchema,
+  assetsListInputSchema,
+  localAssetSaveInputSchema,
+  hostedAssetSaveInputSchema,
+  assetRenameInputSchema,
+  assetDeleteInputSchema,
+  charactersListInputSchema,
+  characterGetInputSchema,
+  studioPromptArgsSchema,
+  generationWorkflowPromptArgsSchema,
+} as const;
+
 export const SPARKRAY_MCP_TOOLS = [
   "sparkray_service_status",
   "sparkray_docs_search",
@@ -577,6 +1014,12 @@ export interface SparkRayMcpFactoryOptions {
   principalBinding?: string;
   /** Disable local filesystem reads when serving remote HTTP clients. Defaults to true in local mode, false in hosted mode. */
   allowLocalFiles?: boolean;
+  /** Optional shared bounded catalog cache (keyed by sha256(baseUrl + principalHash) + query). */
+  catalogCache?: CatalogReadCache;
+  /** TTL in ms for catalog read cache entries (default 60_000; <=0 disables). */
+  catalogCacheTtlMs?: number;
+  /** Upstream base URL used to namespace catalog cache keys (defaults to clientOptions.apiBaseUrl). */
+  catalogBaseUrl?: string;
   onError?: (error: Error) => void;
 }
 
@@ -854,19 +1297,27 @@ async function fetchBoundedImageThumbnail(
         ? AbortSignal.any([signal, AbortSignal.timeout(INLINE_THUMBNAIL_TIMEOUT_MS)])
         : AbortSignal.timeout(INLINE_THUMBNAIL_TIMEOUT_MS);
     const response = await fetchImpl(url, { method: "GET", signal: combinedSignal });
-    if (!response.ok) return undefined;
-    const contentType = (response.headers.get("content-type") ?? declaredMime)
-      .split(";")[0]
-      ?.trim()
-      .toLowerCase();
-    if (!contentType || !INLINE_THUMBNAIL_MIME_TYPES.has(contentType)) return undefined;
-    const declaredLength = Number(response.headers.get("content-length") ?? "0");
-    if (Number.isFinite(declaredLength) && declaredLength > MAX_INLINE_THUMBNAIL_BYTES) {
-      return undefined;
+    let consumed = false;
+    try {
+      if (!response.ok) return undefined;
+      const contentType = (response.headers.get("content-type") ?? declaredMime)
+        .split(";")[0]
+        ?.trim()
+        .toLowerCase();
+      if (!contentType || !INLINE_THUMBNAIL_MIME_TYPES.has(contentType)) return undefined;
+      const declaredLength = Number(response.headers.get("content-length") ?? "0");
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_INLINE_THUMBNAIL_BYTES) {
+        return undefined;
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      consumed = true;
+      if (bytes.byteLength === 0 || bytes.byteLength > MAX_INLINE_THUMBNAIL_BYTES) return undefined;
+      return { data: Buffer.from(bytes).toString("base64"), mimeType: contentType };
+    } finally {
+      if (!consumed) {
+        await cancelResponseBody(response);
+      }
     }
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.byteLength === 0 || bytes.byteLength > MAX_INLINE_THUMBNAIL_BYTES) return undefined;
-    return { data: Buffer.from(bytes).toString("base64"), mimeType: contentType };
   } catch {
     return undefined;
   }
@@ -1087,6 +1538,30 @@ function stateKey(options: SparkRayMcpFactoryOptions): Uint8Array {
   return randomBytes(32);
 }
 
+async function raceWithAbortSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  if (signal === undefined) return promise;
+  if (signal.aborted) {
+    throw signal.reason ?? new Error("The operation was aborted");
+  }
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(signal.reason ?? new Error("The operation was aborted"));
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort !== undefined) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
 export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}): McpServerFactory {
   const client = options.client ?? new SparkRayClient(options.clientOptions);
   const isHosted = options.mode === "hosted";
@@ -1106,6 +1581,10 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
   const includeBalanceInConfirmation = options.includeBalanceInConfirmation ?? isHosted;
   const highCostConfirmThresholdUsd = options.highCostConfirmThresholdUsd?.trim() || "2";
   const principalBinding = options.principalBinding ?? "local-sparkray-user";
+  const principalHash = hashPrincipal(principalBinding);
+  const catalogCache = options.catalogCache;
+  const catalogCacheTtlMs = options.catalogCacheTtlMs ?? DEFAULT_CATALOG_CACHE_TTL_MS;
+  const catalogBaseUrl = options.catalogBaseUrl ?? options.clientOptions?.apiBaseUrl ?? "default";
   const allowLocalFiles = isHosted ? false : (options.allowLocalFiles ?? true);
   const secret = stateKey(options);
   const codec = createRequestStateCodec<BillableState>({
@@ -1647,9 +2126,9 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
         title: "Check SparkRay service status",
         description:
           "Read public health and readiness endpoints for diagnostics or an explicit status request. Not a prerequisite for task creation. No API key is required. " +
-          "Report the `operational` field. On the public surface /readyz answers 404 by design — readiness exposes database and Redis state, so it is registered only on the admin process — and `operational` already accounts for that. Do not report a 404 there as an outage.",
+          "Report the `operational` field. On api.sparkray.ai, /readyz returns 200 when ready or 503 when degraded; if a deployment omits public /readyz and answers 404, `operational` already accounts for that — do not report a 404 there as an outage.",
         inputSchema: emptySchema,
-        outputSchema: resultOf(serviceStatusSchema),
+        outputSchema: serviceStatusOutputSchema,
         annotations: {
           readOnlyHint: true,
           destructiveHint: false,
@@ -1665,11 +2144,8 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
       {
         title: "Search SparkRay documentation",
         description: "Search the bundled index of verified first-party documentation URLs.",
-        inputSchema: z.object({
-          query: z.string().default(""),
-          limit: z.number().int().min(1).max(25).default(10),
-        }),
-        outputSchema: resultOf(z.array(documentationEntrySchema)),
+        inputSchema: docsSearchInputSchema,
+        outputSchema: docsSearchOutputSchema,
         annotations: {
           readOnlyHint: true,
           destructiveHint: false,
@@ -1688,15 +2164,8 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           "Discover enabled models with their catalog prices. Free and read-only. Fetch only the selected model for its schema, or set includeSchema to reuse complete records without another model_get call. " +
           "Returned input schemas are plain JSON Schema; display-only and rate-card annotations are removed. " +
           "Catalog prices are list prices for comparison only - never use them as the price of a request: some input values change the price, and only sparkray_task_quote gives the amount for an exact request.",
-        inputSchema: z.object({
-          modality: z.enum(["image", "video", "audio", "text"]).optional(),
-          provider: z.string().optional(),
-          task: z.string().optional(),
-          search: z.string().optional(),
-          includeSchema: z.boolean().default(false),
-          includeExamples: z.boolean().default(false),
-        }),
-        outputSchema: resultOf(modelListSchema),
+        inputSchema: modelsListInputSchema,
+        outputSchema: modelListOutputSchema,
         annotations: {
           readOnlyHint: true,
           destructiveHint: false,
@@ -1706,6 +2175,38 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
       },
       async (args, ctx) =>
         safely(async () => {
+          if (catalogCache !== undefined && catalogCacheTtlMs > 0) {
+            const key = catalogCacheKey(
+              catalogBaseUrl,
+              principalHash,
+              "models_list",
+              stableJson(args),
+            );
+            return await raceWithAbortSignal(
+              catalogCache.getOrLoad(
+                key,
+                async () => {
+                  const controller = new AbortController();
+                  const timer = setTimeout(
+                    () => controller.abort(new Error("catalog request timed out")),
+                    30_000,
+                  );
+                  timer.unref();
+                  try {
+                    const list = await client.listModels({ ...args, signal: controller.signal });
+                    return {
+                      ...list,
+                      items: (list.items ?? []).map((item) => withPlainInputSchema(item)),
+                    };
+                  } finally {
+                    clearTimeout(timer);
+                  }
+                },
+                catalogCacheTtlMs,
+              ),
+              ctx.mcpReq.signal,
+            );
+          }
           const list = await client.listModels({ ...args, signal: ctx.mcpReq.signal });
           return { ...list, items: (list.items ?? []).map((item) => withPlainInputSchema(item)) };
         }),
@@ -1719,8 +2220,8 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           "Return one exact model, its live input schema and catalog pricing. Free and read-only. Reuse a complete record already obtained from models_list with includeSchema. " +
           "The input schema is plain JSON Schema; display-only and rate-card annotations are removed. " +
           "Some input values change the price, so catalog prices are for comparison only; sparkray_task_quote gives the amount for an exact request.",
-        inputSchema: z.object({ model: z.string().min(1) }),
-        outputSchema: resultOf(apiModelSchema),
+        inputSchema: modelGetInputSchema,
+        outputSchema: apiModelOutputSchema,
         annotations: {
           readOnlyHint: true,
           destructiveHint: false,
@@ -1729,9 +2230,39 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
         },
       },
       async ({ model }, ctx) =>
-        safely(async () =>
-          withPlainInputSchema(await client.getModel(model, { signal: ctx.mcpReq.signal })),
-        ),
+        safely(async () => {
+          if (catalogCache !== undefined && catalogCacheTtlMs > 0) {
+            const key = catalogCacheKey(
+              catalogBaseUrl,
+              principalHash,
+              "model_get",
+              stableJson({ model }),
+            );
+            return await raceWithAbortSignal(
+              catalogCache.getOrLoad(
+                key,
+                async () => {
+                  const controller = new AbortController();
+                  const timer = setTimeout(
+                    () => controller.abort(new Error("catalog request timed out")),
+                    30_000,
+                  );
+                  timer.unref();
+                  try {
+                    return withPlainInputSchema(
+                      await client.getModel(model, { signal: controller.signal }),
+                    );
+                  } finally {
+                    clearTimeout(timer);
+                  }
+                },
+                catalogCacheTtlMs,
+              ),
+              ctx.mcpReq.signal,
+            );
+          }
+          return withPlainInputSchema(await client.getModel(model, { signal: ctx.mcpReq.signal }));
+        }),
     );
 
     if (allowsCapability("read_balance")) {
@@ -1742,7 +2273,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           description:
             "Return the USD balance available for new tasks and the USD held by unsettled tasks, as exact decimal strings. Free and read-only. Not a prerequisite for task creation. Needs the read_balance permission on the key.",
           inputSchema: emptySchema,
-          outputSchema: resultOf(balanceSchema),
+          outputSchema: balanceOutputSchema,
           annotations: {
             readOnlyHint: true,
             destructiveHint: false,
@@ -1763,15 +2294,8 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
             "Report task counts and spend for a period. Free and read-only. from and to are UTC dates (YYYY-MM-DD), both inclusive; the default is the last 30 days. " +
             "totalSpend is settled final charges in USD; heldUsd is still reserved by unsettled tasks and not yet charged. " +
             "This is not the balance and not a generation prerequisite. Needs the read_usage permission on the key.",
-          inputSchema: z
-            .object({
-              from: z.iso.date().optional().describe("Inclusive UTC date, YYYY-MM-DD."),
-              to: z.iso.date().optional().describe("Inclusive UTC date, YYYY-MM-DD."),
-              model: z.string().min(1).optional(),
-              state: z.string().min(1).optional(),
-            })
-            .strict(),
-          outputSchema: resultOf(usageReportSchema),
+          inputSchema: usageGetInputSchema,
+          outputSchema: usageReportOutputSchema,
           annotations: {
             readOnlyHint: true,
             destructiveHint: false,
@@ -1802,17 +2326,8 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
             "from is inclusive and to is exclusive (RFC 3339 or YYYY-MM-DD, UTC). Keep the filters unchanged across pages and pass nextCursor back as cursor; never build a cursor yourself. limit is 1-100. " +
             "cost is the reservation until settled is true, then the final charge (see costStatus). " +
             "Not a polling endpoint; use sparkray_task_wait for one task. Needs the read_tasks permission.",
-          inputSchema: z
-            .object({
-              from: z.string().min(1).optional(),
-              to: z.string().min(1).optional(),
-              state: taskStateFilterSchema.optional(),
-              model: z.string().min(1).optional(),
-              limit: z.number().int().min(1).max(100).optional(),
-              cursor: z.string().min(1).optional(),
-            })
-            .strict(),
-          outputSchema: resultOf(taskListSchema),
+          inputSchema: tasksListInputSchema,
+          outputSchema: taskListOutputSchema,
           annotations: {
             readOnlyHint: true,
             destructiveHint: false,
@@ -1844,8 +2359,8 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
             "cost is the reservation until settled is true, then the final charge (see costStatus). " +
             "reviewPending=true means the task exists and is being verified: keep polling, never resubmit. " +
             TASK_OUTPUT_NOTE,
-          inputSchema: z.object({ taskId: z.string().min(1) }),
-          outputSchema: resultOf(taskRecordSchema),
+          inputSchema: taskGetInputSchema,
+          outputSchema: taskRecordOutputSchema,
           annotations: {
             readOnlyHint: true,
             destructiveHint: false,
@@ -1878,18 +2393,8 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
             "If the wait times out, the result is an error that carries the taskId: the task keeps running and is billed normally - call this tool again with the same taskId, never create the task again. " +
             "A failed, expired or canceled task is returned (not thrown) with errorCode and errorMessage. " +
             TASK_OUTPUT_NOTE,
-          inputSchema: z.object({
-            taskId: z.string().min(1),
-            intervalSeconds: z
-              .number()
-              .int()
-              .min(1)
-              .max(60)
-              .optional()
-              .describe("Fixed polling interval in seconds. Omit to use the adaptive backoff."),
-            timeoutSeconds: z.number().int().min(1).max(maxWaitSeconds).default(60),
-          }),
-          outputSchema: resultOf(taskRecordSchema),
+          inputSchema: getTaskWaitInputSchema(maxWaitSeconds),
+          outputSchema: taskRecordOutputSchema,
           annotations: {
             readOnlyHint: true,
             destructiveHint: false,
@@ -1954,20 +2459,8 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
         {
           title: "Import remote media or LoRA weights",
           description: "Import a direct public HTTPS file into temporary storage. Use its sparkray://f/ URI in model input. No generation. Never supply credentials or a local path.",
-          inputSchema: z.strictObject({
-            url: z.string().url().max(8192).refine((value) => {
-              if (!/^https:\/\/[^/@]+\//i.test(value) || /[\s\\#]/.test(value)) return false;
-              try {
-                const url = new URL(value);
-                const host = url.hostname.replace(/\.$/, "");
-                return !url.username && !url.password && !url.port && url.pathname !== "/" &&
-                  /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}$/i.test(host) &&
-                  !/\.(localhost|local|internal)$/i.test(host);
-              } catch { return false; }
-            }, "Use a direct public HTTPS file URL without credentials or fragments.")
-              .describe("Public HTTPS file URL with a DNS hostname. No IP addresses, local paths or fragments."),
-          }),
-          outputSchema: resultOf(uploadedFileSchema),
+          inputSchema: fileImportInputSchema,
+          outputSchema: uploadedFileOutputSchema,
           annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         },
         async ({ url }, ctx) => safely(() => client.importFile({ url }, { signal: ctx.mcpReq.signal })),
@@ -1978,13 +2471,8 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
         {
           title: "Compare exact USD quotes",
           description: "Quote the same input concurrently across 2–8 models. Sorted by USD reservation, unsupported inputs last. Free, no tasks or reservations.",
-          inputSchema: z.object({
-            models: z.array(z.string().trim().min(1)).min(2).max(8).describe("Exact catalog model IDs"),
-            input: z.record(z.string(), z.unknown()).describe("Same model input for every candidate"),
-          }),
-          outputSchema: resultOf(z.array(z.object({
-            model: z.string(), usdAmount: z.string().nullable(), unit: z.string().nullable(), error: z.string().optional(),
-          }))),
+          inputSchema: quotesCompareInputSchema,
+          outputSchema: quotesCompareOutputSchema,
           annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
         },
         async ({ models, input }, ctx) => {
@@ -2012,16 +2500,8 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           title: "Upload a local file to SparkRay",
           description:
             "Read a file from this computer, upload it, and return the sparkray:// URI to put in a model input field. Use this whenever the user refers to a file on their machine. Images, video, audio, reference documents and LoRA weights are recognised by extension; the server sets the size limit per upload. Uploads are temporary (at most a day). No task is created and nothing is charged for generation. Public HTTPS media URLs need no upload at all — pass them straight to the model input when its schema accepts a URL.",
-          inputSchema: z.object({
-            path: z
-              .string()
-              .min(1)
-              .describe("Absolute path to the file on this computer, as the user gave it."),
-            contentType: uploadContentTypeSchema
-              .optional()
-              .describe("Only when the file extension is missing or wrong; otherwise inferred."),
-          }),
-          outputSchema: resultOf(uploadedFileSchema),
+          inputSchema: uploadFileInputSchema,
+          outputSchema: uploadedFileOutputSchema,
           annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -2050,11 +2530,8 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           description:
             "Create a short-lived signed URL for one output file of a task created by the current key, when the URL in the task output has expired. Free; reserves and charges nothing. " +
             "Pass the file key from outputFiles. Use the URL right away; never store, log or share it. A 410 means the output is no longer available. Needs the read_tasks permission.",
-          inputSchema: z.object({
-            taskId: z.string().min(1),
-            key: z.string().min(1).optional().describe("The output file key from outputFiles."),
-          }),
-          outputSchema: resultOf(downloadTicketSchema),
+          inputSchema: downloadUrlCreateInputSchema,
+          outputSchema: downloadTicketOutputSchema,
           annotations: {
             readOnlyHint: true,
             destructiveHint: false,
@@ -2067,34 +2544,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
       );
     }
 
-    const quoteTaskSchema = z.object({
-      model: z.string().min(1),
-      input: z.record(z.string(), z.unknown()),
-      maxCostUsd: maxCostUsdSchema
-        .optional()
-        .describe("Optional: also check the quote against this USD ceiling."),
-    });
-    const baseCreateTaskFields = {
-      model: z.string().min(1),
-      input: z.record(z.string(), z.unknown()),
-      maxCostUsd: maxCostUsdSchema.optional(),
-      webhookUrl: z
-        .string()
-        .min(1)
-        .optional()
-        .describe("Optional public HTTPS URL that receives task.succeeded / task.failed."),
-      idempotencyKey: idempotencyKeySchema.optional(),
-    };
-    const confirmationTokenField = z
-      .string()
-      .min(1)
-      .optional()
-      .describe(
-        "Signed confirmation token returned by a prior call when user approval is required (either in clients without form elicitation or after approving a high-cost spending confirmation on sparkray.ai). Pass it only after explicit user approval, with unchanged arguments.",
-      );
-    const createTaskSchema = isHosted
-      ? z.object({ ...baseCreateTaskFields, confirmation_token: confirmationTokenField })
-      : z.object(baseCreateTaskFields);
+    const createTaskSchema = isHosted ? hostedCreateTaskInputSchema : localCreateTaskInputSchema;
 
     server.registerTool(
       "sparkray_task_quote",
@@ -2105,8 +2555,8 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           "Returns amountUsd (what would be reserved) and worstCaseUsd (the highest amount the request may reserve). A quote is an estimate, not a locked price. " +
           "If no usable USD amount comes back, the result is an error: do not create the task. " +
           "Use this as step one when the client cannot show confirmations: show the user worstCaseUsd, then pass the amount the user approves as maxCostUsd to sparkray_task_create.",
-        inputSchema: quoteTaskSchema,
-        outputSchema: resultOf(quoteResultSchema),
+        inputSchema: quoteTaskInputSchema,
+        outputSchema: quoteResultOutputSchema,
         annotations: {
           readOnlyHint: true,
           destructiveHint: false,
@@ -2137,22 +2587,8 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
         {
           title: "Enhance a SparkRay prompt",
           description: "Paid rewrite with explicit form confirmation. Returns prompt, taskId and costUsd. No generation task is submitted.",
-          inputSchema: z.object({
-            prompt: z.string().trim().min(1).max(4000),
-            taskType: z.enum(["character-animation", "chat", "image-edit", "image-to-image", "image-to-video",
-              "reference-to-video", "text-to-image", "text-to-video", "video-edit", "video-extend"]).optional(),
-            approach: z.enum(["balanced", "expand", "tighten", "polish", "structure"]).optional(),
-            look: z.enum(["cinematic", "photoreal", "anime", "illustration", "3d-render", "product-shot"]).optional(),
-            model: z.string().optional(),
-            direction: z.string().max(1200).optional(),
-            language: z.enum(["same", "en"]).optional(),
-            locale: z.string().optional(),
-            idempotencyKey: idempotencyKeySchema.optional(),
-          }).strict(),
-          outputSchema: resultOf(z.object({
-            prompt: z.string(), costUsd: z.string(), taskId: z.string(),
-            settled: z.boolean(), replayed: z.boolean(),
-          }).passthrough()),
+          inputSchema: promptEnhanceInputSchema,
+          outputSchema: promptEnhanceOutputSchema,
           annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         },
         async (args, ctx) => {
@@ -2195,7 +2631,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
             "The result echoes idempotencyKey: after a timeout or transport error, call again with that same key and unchanged arguments so the server returns the same task instead of a second paid one. " +
             "pendingVerification=true means the task exists and is being verified: keep the taskId and poll, never resubmit.",
           inputSchema: createTaskSchema,
-          outputSchema: resultOf(createdTaskSchema),
+          outputSchema: createdTaskOutputSchema,
           annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -2260,14 +2696,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
         },
       );
 
-      const baseRetryTaskFields = {
-        taskId: z.string().min(1).describe("The source task to run again as a new task."),
-        maxCostUsd: maxCostUsdSchema.optional(),
-        idempotencyKey: idempotencyKeySchema.optional(),
-      };
-      const retryTaskSchema = isHosted
-        ? z.object({ ...baseRetryTaskFields, confirmation_token: confirmationTokenField })
-        : z.object(baseRetryTaskFields);
+      const retryTaskSchema = isHosted ? hostedRetryTaskInputSchema : localRetryTaskInputSchema;
 
       server.registerTool(
         "sparkray_task_retry",
@@ -2281,7 +2710,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
               : "If this MCP client supports confirmations, the user must accept the USD amount; otherwise maxCostUsd is required and must be an amount the user approved (get it from sparkray_task_quote with the source task's model and input). ") +
             "Reuse the echoed idempotencyKey after a timeout or transport error. A 409 means the task cannot be retried (being verified, content purged, or part of a batch).",
           inputSchema: retryTaskSchema,
-          outputSchema: resultOf(createdTaskSchema),
+          outputSchema: createdTaskOutputSchema,
           annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -2372,15 +2801,8 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
             "This is NOT cancel: there is no cancel API, a queued or running task keeps running, and purging it is refused (409) until it has finished and settled - wait with sparkray_task_wait first. " +
             "Billing records stay: the charge, model, state and timestamps remain queryable, and nothing is refunded. Repeating the call on an already purged task changes nothing. " +
             "Download any result the user still wants first. The user must confirm in a confirmation dialog; a client that cannot show one cannot purge. Needs the purge_tasks permission.",
-          inputSchema: z.object({
-            taskId: z
-              .string()
-              .min(1)
-              .describe(
-                "The exact task whose content should be deleted. Only call this for a task the user named; never sweep task history on your own initiative.",
-              ),
-          }),
-          outputSchema: resultOf(purgeTaskResultSchema),
+          inputSchema: taskPurgeInputSchema,
+          outputSchema: purgeTaskResultOutputSchema,
           annotations: {
             readOnlyHint: false,
             destructiveHint: true,
@@ -2417,11 +2839,6 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
       );
     }
 
-    const assetIdSchema = z
-      .string()
-      .min(1)
-      .describe("The asset id (ast_…) or its sparkray://a/<id> reference; both are accepted.");
-
     if (allowsCapability("read_assets")) {
       server.registerTool(
         "sparkray_assets_list",
@@ -2431,29 +2848,8 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
             "List the files saved in the asset library this key reaches, newest first unless sort says otherwise. Free and read-only. Every matching asset comes back in one response. " +
             "Each item's uri (sparkray://a/<id>) goes straight into any media field of a model input - no upload or download step. " +
             "url is a short-lived signed preview; use it to show the file, never store it. Needs the read_assets permission.",
-          inputSchema: z
-            .object({
-              kind: z.enum(["image", "video", "audio"]).optional(),
-              source: z
-                .enum(["task_output", "upload"])
-                .optional()
-                .describe("Only assets saved from this source."),
-              query: z
-                .string()
-                .max(120)
-                .optional()
-                .describe("Case-insensitive part of the asset name, model or tags."),
-              favorite: z
-                .boolean()
-                .optional()
-                .describe("true lists only favorites, false only assets that are not favorites."),
-              sort: z
-                .enum(["recent", "oldest", "name", "size"])
-                .optional()
-                .describe("recent (default, newest first), oldest, name (A to Z) or size (largest first)."),
-            })
-            .strict(),
-          outputSchema: resultOf(assetListSchema),
+          inputSchema: assetsListInputSchema,
+          outputSchema: assetListOutputSchema,
           annotations: {
             readOnlyHint: true,
             destructiveHint: false,
@@ -2476,47 +2872,9 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
     }
 
     if (allowsCapability("manage_assets")) {
-      const baseAssetSaveFields = {
-        taskId: z.string().min(1).optional(),
-        key: z
-          .string()
-          .min(1)
-          .optional()
-          .describe("With taskId: the output file key (from outputFiles)."),
-        fileId: z
-          .string()
-          .min(1)
-          .optional()
-          .describe("A committed upload: fil_… or sparkray://f/…"),
-        name: z
-          .string()
-          .min(1)
-          .max(120)
-          .optional()
-          .describe("Up to 120 characters; a path defaults to its file name."),
-        idempotencyKey: z
-          .string()
-          .min(1)
-          .optional()
-          .describe(
-            "Reuse the key from an uncertain earlier attempt to replay that save. Not used with path, which uploads again on every call.",
-          ),
-      };
       const assetSaveInputSchema = isHosted
-        ? z.object(baseAssetSaveFields).strict()
-        : z
-            .object({
-              ...baseAssetSaveFields,
-              path: z
-                .string()
-                .min(1)
-                .optional()
-                .describe("Absolute path to a file on this computer, as the user gave it."),
-              contentType: uploadContentTypeSchema
-                .optional()
-                .describe("With path: only when the file extension is missing or wrong."),
-            })
-            .strict();
+        ? hostedAssetSaveInputSchema
+        : localAssetSaveInputSchema;
 
       server.registerTool(
         "sparkray_asset_save",
@@ -2529,7 +2887,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
               : "Give exactly one source: taskId (an output of one of this key's tasks; key picks which output, the first by default), path (an absolute path to a file on this computer, uploaded first), or fileId (a committed sparkray://f/ upload). ") +
             "Saving the same task output or upload again returns the existing asset. Needs the manage_assets permission.",
           inputSchema: assetSaveInputSchema,
-          outputSchema: resultOf(assetSchema),
+          outputSchema: assetOutputSchema,
           annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -2612,8 +2970,8 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           title: "Rename a saved SparkRay asset",
           description:
             "Change an asset's name. Its sparkray://a/<id> uri stays the same, so model inputs that already use it keep working. Needs the manage_assets permission.",
-          inputSchema: z.object({ assetId: assetIdSchema, name: z.string().min(1).max(120) }).strict(),
-          outputSchema: resultOf(assetSchema),
+          inputSchema: assetRenameInputSchema,
+          outputSchema: assetOutputSchema,
           annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -2632,8 +2990,8 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           description:
             "Permanently delete one asset from the library. Its sparkray://a/<id> uri stops working in new requests at once and the stored file is removed; there is no undo. " +
             "Only delete an asset the user named. The user must confirm in a confirmation dialog; a client that cannot show one cannot delete. Needs the manage_assets permission.",
-          inputSchema: z.object({ assetId: assetIdSchema }).strict(),
-          outputSchema: resultOf(assetDeletedSchema),
+          inputSchema: assetDeleteInputSchema,
+          outputSchema: assetDeletedOutputSchema,
           annotations: {
             readOnlyHint: false,
             destructiveHint: true,
@@ -2661,10 +3019,6 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
       );
     }
 
-    const characterUsage =
-      "To use a character, put the uri (sparkray://a/<id>) of its images, in the order given, into the reference image field of the model's input (sparkray_model_get shows which field), and refer to them in the prompt the way that model's page describes. " +
-      "Characters are created and edited on the web; these tools only read them.";
-
     if (allowsCapability("read_assets")) {
       server.registerTool(
         "sparkray_assets_usage_get",
@@ -2674,7 +3028,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
             "Return the asset library storage plan, current stored file count and bytes against limits, daily save usage, and the next plan tier when applicable. " +
             "Free and read-only. Use it to check remaining storage allowance or explain a refused save. Needs the read_assets permission.",
           inputSchema: emptySchema,
-          outputSchema: resultOf(assetUsageSchema),
+          outputSchema: assetUsageOutputSchema,
           annotations: {
             readOnlyHint: true,
             destructiveHint: false,
@@ -2692,17 +3046,9 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           description:
             "List the characters in the asset library this key reaches: named sets of images, each image an asset with its own uri. Newest first, one page at a time; pass nextCursor back as cursor to continue. " +
             "Pass assetId to filter this page by reference asset. Empty pages may still have a nextCursor. Free and read-only. Needs the read_assets permission. " +
-            characterUsage,
-          inputSchema: z
-            .object({
-              assetId: assetIdSchema
-                .optional()
-                .describe("Filter the current page by this asset (ast_… or sparkray://a/<id>)."),
-              cursor: z.string().min(1).optional(),
-              limit: z.number().int().min(1).max(100).default(20),
-            })
-            .strict(),
-          outputSchema: resultOf(characterListSchema),
+            CHARACTER_USAGE,
+          inputSchema: charactersListInputSchema,
+          outputSchema: characterListOutputSchema,
           annotations: {
             readOnlyHint: true,
             destructiveHint: false,
@@ -2730,17 +3076,9 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           title: "Get a SparkRay character",
           description:
             "Read one character with its images in order, each with its uri and a fresh short-lived signed preview URL (never store it). An unknown character and one outside this key's library both return 404. Free and read-only. Needs the read_assets permission. " +
-            characterUsage,
-          inputSchema: z
-            .object({
-              characterId: z
-                .string()
-                .min(1)
-                .max(40)
-                .describe("The character id from sparkray_characters_list."),
-            })
-            .strict(),
-          outputSchema: resultOf(characterSchema),
+            CHARACTER_USAGE,
+          inputSchema: characterGetInputSchema,
+          outputSchema: characterOutputSchema,
           annotations: {
             readOnlyHint: true,
             destructiveHint: false,
@@ -2767,7 +3105,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           {
             uri: uri.href,
             mimeType: "application/json",
-            text: JSON.stringify(DOCUMENTATION, null, 2),
+            text: DOCUMENTATION_INDEX_JSON,
           },
         ],
       }),
@@ -2783,24 +3121,14 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
       },
       async (uri) => ({
         contents: [
-          { uri: uri.href, mimeType: "application/yaml", text: await readOpenApiContract() },
+          { uri: uri.href, mimeType: "application/yaml", text: await readCachedOpenApiContract() },
         ],
       }),
     );
 
-    const studioPrompts = [
-      ["sparkray_cinema_shot", "Plan a cinema shot",
-        "Write a director’s shot blueprint with composition, camera position and motion, lens focal length, lighting, color palette and duration. Translate it into a single feasible prompt. Keep unsupported controls in the prose."],
-      ["sparkray_multi_shot_storyboard", "Build a multi-shot storyboard",
-        "Number each shot and carry wardrobe, lighting and screen direction across cuts. Quote text-to-image keyframes first. After approval, generate and review the frames. Pass each approved image into its image-to-video clip, re-quote every clip and show the stage totals before asking to spend."],
-      ["sparkray_cast_consistent_video", "Keep a Cast character consistent",
-        "Use sparkray_characters_list then sparkray_character_get. Confirm the character and permission to use the likeness. Take a stable sparkray://a/ image URI from the character assets, never a preview URL or entity ID. Reuse that reference and identity description for every supported reference-to-video shot."],
-      ["sparkray_enhance_and_generate", "Enhance a prompt and generate",
-        "Prompt enhancement is separately paid. Ask for approval of the rewrite cost before sparkray_prompt_enhance. Show the rewrite for review. Quote generation with the approved rewritten prompt and ask separately for generation approval."],
-    ] as const;
-    for (const [name, title, workflow] of studioPrompts) {
+    for (const [name, title, workflow] of STUDIO_PROMPTS) {
       server.registerPrompt(name, {
-        title, description: workflow, argsSchema: z.object({ goal: z.string().trim().min(1) }),
+        title, description: workflow, argsSchema: studioPromptArgsSchema,
       }, ({ goal }) => ({
         messages: [{ role: "user", content: { type: "text",
           text: `Goal: ${goal}\n${workflow} Check the live schema with sparkray_model_get. Before each generation call sparkray_task_quote, show worstCaseUsd in USD and wait for explicit approval. Only then use sparkray_task_create with the approved maxCostUsd. Keep the idempotency key and resume sparkray_task_wait with the same taskId.`,
@@ -2814,7 +3142,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
         title: "Plan a safe SparkRay generation",
         description:
           "Build a workflow using the live model schema, a free quote, an explicitly approved paid step, and the results.",
-        argsSchema: z.object({ goal: z.string().min(1), model: z.string().optional() }),
+        argsSchema: generationWorkflowPromptArgsSchema,
       },
       ({ goal, model }) => ({
         messages: [
