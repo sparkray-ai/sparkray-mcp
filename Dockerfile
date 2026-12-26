@@ -9,9 +9,10 @@ WORKDIR /app
 COPY package.json tsconfig.json ./
 COPY scripts ./scripts
 COPY src ./src
-COPY vendor* ./vendor/
 
-RUN if [ -f vendor/sparkray-sdk.tgz ]; then \
+RUN --mount=type=bind,target=/ctx \
+    if [ -f /ctx/vendor/sparkray-sdk.tgz ]; then \
+      mkdir -p vendor && cp /ctx/vendor/sparkray-sdk.tgz vendor/sparkray-sdk.tgz && \
       node -e 'const fs=require("fs"),p=JSON.parse(fs.readFileSync("package.json","utf8"));p.dependencies["@sparkray/sdk"]="file:./vendor/sparkray-sdk.tgz";fs.writeFileSync("package.json",JSON.stringify(p,null,2)+"\n")'; \
     fi \
   && npm install --no-audit --no-fund \
@@ -22,6 +23,14 @@ RUN if [ -f vendor/sparkray-sdk.tgz ]; then \
 
 FROM node:22-alpine AS runtime
 WORKDIR /app
+
+LABEL org.opencontainers.image.title="SparkRay MCP" \
+      org.opencontainers.image.description="Official MCP server for SparkRay: model catalog, free USD quotes, and guarded paid tasks over stdio or Streamable HTTP." \
+      org.opencontainers.image.url="https://sparkray.ai" \
+      org.opencontainers.image.documentation="https://sparkray.ai/docs" \
+      org.opencontainers.image.source="https://github.com/sparkray-ai/sparkray-mcp" \
+      org.opencontainers.image.vendor="SparkRay" \
+      org.opencontainers.image.licenses="MIT"
 
 ENV NODE_ENV=production \
     PORT=8080 \
