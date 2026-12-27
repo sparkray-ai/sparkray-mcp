@@ -1,0 +1,27 @@
+{
+  "name": "sparkray",
+  "version": "0.2.0",
+  "description": "Official SparkRay MCP server: browse the multimodal model catalog, get free USD cost quotes, and run confirmed image, video, audio, and text tasks.",
+  "mcpServers": {
+    "sparkray": {
+      "command": "npx",
+      "args": [
+        "--yes",
+        "--package=@sparkray/mcp",
+        "sparkray-mcp"
+      ],
+      "env": {
+        "SPARKRAY_API_KEY": "${SPARKRAY_API_KEY}"
+      }
+    }
+  },
+  "settings": [
+    {
+      "name": "SparkRay API Key",
+      "description": "Your SparkRay API key (sk-sr-...) from https://sparkray.ai/console. Paid tasks are billed in USD, pay-as-you-go.",
+      "envVar": "SPARKRAY_API_KEY",
+      "sensitive": true
+    }
+  ],
+  "contextFileName": "GEMINI.md"
+}
