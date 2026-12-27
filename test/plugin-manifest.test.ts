@@ -93,7 +93,7 @@ void test("the README documents all 25 tools and the hosted remote MCP endpoint"
   assert.equal(SPARKRAY_MCP_TOOLS.length, 25);
   const readme = readFileSync(new URL("README.md", repoRoot), "utf8");
   for (const tool of SPARKRAY_MCP_TOOLS) assert.ok(readme.includes(tool), `README misses ${tool}`);
-  assert.ok(readme.includes("https://mcp.sparkray.ai/mcp"), "README misses hosted endpoint");
+  assert.match(readme, /`https:\/\/mcp\.sparkray\.ai\/mcp`/, "README misses hosted endpoint");
   for (const gone of ["quoteId", "maxCharge", "retentionSeconds"]) {
     assert.equal(readme.includes(gone), false, `README still mentions ${gone}`);
   }

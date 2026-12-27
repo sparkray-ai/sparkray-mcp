@@ -162,8 +162,9 @@ void test("a local file goes through the whole chain, returning a sparkray:// UR
     const text = JSON.stringify(result);
     assert.match(text, /sparkray:\/\/file_1/);
     assert.equal(seen.put, "PUT", "the bytes must genuinely be PUT");
-    assert.ok(
-      !text.includes("r2.cloudflarestorage.com"),
+    assert.doesNotMatch(
+      text,
+      /r2\.cloudflarestorage\.com/i,
       "an object-storage URL appeared in the return value",
     );
     assert.ok(!text.includes("X-Amz-Signature"), "a signature appeared in the return value");

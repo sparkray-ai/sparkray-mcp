@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { hkdfSync } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -336,8 +336,10 @@ void test("auth cache TTL clamping and cache key format enforce strict tenant & 
   assert.equal(parseCatalogCacheTtlMs(0), 0);
   assert.equal(parseCatalogCacheTtlMs(900_000), 300_000);
 
-  // Key MUST equal sha256(mode + ":" + token + ":" + clientIp).
-  const expectedOauth = createHash("sha256").update("oauth:tok_abc:203.0.113.1").digest("hex");
+  // Key MUST be derived via HKDF-SHA256 isolated by mode and client IP.
+  const expectedOauth = Buffer.from(
+    hkdfSync("sha256", "tok_abc", "oauth:203.0.113.1", "sparkray.mcp.auth-cache", 32),
+  ).toString("hex");
   assert.equal(authCacheKey("oauth", "tok_abc", "203.0.113.1"), expectedOauth);
   assert.notEqual(
     authCacheKey("oauth", "tok_abc", "203.0.113.1"),

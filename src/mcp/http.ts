@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { Readable } from "node:stream";
 
@@ -76,13 +76,21 @@ function parsePort(value: string | undefined, fallback: string): number {
  * Supports passing an origin without `/api/v1` (such as `http://sparkray-api.internal:8080`
  * on Fly.io private networking) as well as a full `.../api/v1` URL.
  */
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
 export function resolveUpstreamUrls(
   rawApiBaseUrl: string | undefined,
   rawServiceBaseUrl: string | undefined,
 ): { apiBaseUrl?: string; serviceBaseUrl?: string } {
   const result: { apiBaseUrl?: string; serviceBaseUrl?: string } = {};
   if (rawApiBaseUrl && rawApiBaseUrl.trim() !== "") {
-    const trimmed = rawApiBaseUrl.trim().replace(/\/+$/, "");
+    const trimmed = stripTrailingSlashes(rawApiBaseUrl.trim());
     const parsed = new URL(trimmed);
     const hasPath = parsed.pathname !== "" && parsed.pathname !== "/";
     result.apiBaseUrl = hasPath ? trimmed : `${trimmed}/api/v1`;
@@ -91,7 +99,7 @@ export function resolveUpstreamUrls(
     }
   }
   if (rawServiceBaseUrl && rawServiceBaseUrl.trim() !== "") {
-    result.serviceBaseUrl = rawServiceBaseUrl.trim().replace(/\/+$/, "");
+    result.serviceBaseUrl = stripTrailingSlashes(rawServiceBaseUrl.trim());
   }
   return result;
 }
@@ -111,7 +119,10 @@ async function readBoundedBody(request: IncomingMessage): Promise<Buffer> {
 }
 
 function callerPrincipal(apiKey: string): string {
-  return `remote:${createHash("sha256").update(apiKey).digest("hex").slice(0, 32)}`;
+  const derived = Buffer.from(
+    hkdfSync("sha256", apiKey, Buffer.alloc(0), "sparkray.mcp.principal", 16),
+  ).toString("hex");
+  return `remote:${derived}`;
 }
 
 export async function startHttpServer(

@@ -1,5 +1,5 @@
 import { MCP_VERSION } from "../generated/package-version.js";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, resolve, sep } from "node:path";
@@ -1534,7 +1534,9 @@ function stateKey(options: SparkRayMcpFactoryOptions): Uint8Array {
     return key;
   }
   const apiKey = options.clientOptions?.apiKey ?? process.env.SPARKRAY_API_KEY;
-  if (apiKey) return createHash("sha256").update(`sparkray.mcp.state\0${apiKey}`).digest();
+  if (apiKey) {
+    return new Uint8Array(hkdfSync("sha256", apiKey, Buffer.alloc(0), "sparkray.mcp.state", 32));
+  }
   return randomBytes(32);
 }
 

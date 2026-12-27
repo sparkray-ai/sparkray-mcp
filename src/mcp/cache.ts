@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, hkdfSync } from "node:crypto";
 
 export const DEFAULT_MAX_RATE_LIMIT_BUCKETS = 10_000;
 export const DEFAULT_AUTH_CACHE_MAX_ENTRIES = 10_000;
@@ -211,13 +211,15 @@ export async function cancelResponseBody(response: Response | undefined): Promis
   }
 }
 
-/** Strict tenant + IP-isolated auth cache key: sha256(mode + ":" + token + ":" + clientIp). */
+/** Strict tenant + IP-isolated auth cache key derived via HKDF-SHA256. */
 export function authCacheKey(
   mode: "oauth" | "api_key",
   token: string,
   clientIp: string,
 ): string {
-  return createHash("sha256").update(`${mode}:${token}:${clientIp}`).digest("hex");
+  return Buffer.from(
+    hkdfSync("sha256", token, `${mode}:${clientIp}`, "sparkray.mcp.auth-cache", 32),
+  ).toString("hex");
 }
 
 /** Strict baseUrl + principal-isolated catalog cache key. */

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, hkdfSync, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { isIP } from "node:net";
 import { Readable } from "node:stream";
@@ -238,12 +238,15 @@ function parseCanonicalUrl(raw: string | undefined, label: string, requireHttps:
 }
 
 function stripTrailingSlash(value: string): string {
-  return value.endsWith("/") && value.length > 1 ? value.replace(/\/+$/, "") : value;
+  let end = value.length;
+  while (end > 1 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return value.slice(0, end);
 }
 
 function normalizeResourceUri(parsed: URL): string {
-  const pathname =
-    parsed.pathname.length > 1 ? parsed.pathname.replace(/\/+$/, "") : parsed.pathname;
+  const pathname = stripTrailingSlash(parsed.pathname);
   return `${parsed.origin}${pathname === "/" ? "" : pathname}`;
 }
 
@@ -664,7 +667,9 @@ function createSpendConfirmationClient(params: {
 }
 
 function hashDirectKey(apiKey: string): string {
-  return createHash("sha256").update(apiKey).digest("hex").slice(0, 32);
+  return Buffer.from(
+    hkdfSync("sha256", apiKey, Buffer.alloc(0), "sparkray.mcp.direct-key", 16),
+  ).toString("hex");
 }
 
 export async function startHostedHttpServer(
