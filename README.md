@@ -230,7 +230,9 @@ public HTTPS URL that receives `task.succeeded` / `task.failed`) and optional `i
 
 Prompt enhancement reads the free public offer and shows the maximum USD reservation in a
 confirmation form. If the price or the form is unavailable, the tool stops before sending the
-prompt. A rewrite returns synchronously and does not start generation.
+prompt. A rewrite returns synchronously and does not start generation. It is not a task to wait for:
+after a timeout or connection error (`outcomeUnknown: true`), call the tool again with the same
+`idempotencyKey` and unchanged arguments, and a finished rewrite is returned without a second charge.
 
 Task creation and retry follow **quote → approval → create** and fail closed:
 
@@ -317,6 +319,9 @@ next. Quote the `requestId` when you contact support.
 | 429 rate limit | Wait (honors `retryAfterSeconds` when present) |
 | 503 pricing unavailable | Retry the quote later; nothing was created |
 | network error / timeout / 5xx on create | The task may exist: call again with the same `idempotencyKey` and unchanged arguments |
+| network error / timeout / other 5xx on a prompt rewrite | It may be done and charged: call again with the same `idempotencyKey` and unchanged arguments |
+| 409 on a prompt rewrite | It is still running, or it failed without a charge: wait two minutes and repeat it once with the same `idempotencyKey`; use a new key only if the answer is 409 again |
+| prompt rewrite failed or declined | Nothing was charged and the key is used up: try again without `idempotencyKey` |
 | any error while waiting for or reading a task | Read the same `taskId` again; never create it again |
 | confirmation expired, rejected or already used | Look for the task first; ask for a new confirmation only with the same `idempotencyKey` |
 

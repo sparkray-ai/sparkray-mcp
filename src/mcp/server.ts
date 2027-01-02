@@ -1100,6 +1100,14 @@ function accountRestriction(
   return undefined;
 }
 
+/** How a newer SDK begins the way out it appends to a failed create or a failed rewrite. */
+const SDK_RECOVERY_NOTES = [
+  " The task may already have been created. Send the same request again ",
+  " The rewrite may already be done and charged. Send the same request again ",
+  " A rewrite with idempotency key ",
+  " Use a new idempotency key to try again.",
+] as const;
+
 /**
  * What went wrong, without the way out a newer SDK appends for its own callers ("send the same
  * request again, including expectedCost …"). A tool caller is told what to do in `action` and
@@ -1107,12 +1115,15 @@ function accountRestriction(
  */
 function withoutRecoveryNote(error: Error): string {
   const taskId = errorIdentifier(error, "taskId");
-  const start = error.message.lastIndexOf(
+  const notes =
     taskId === undefined
-      ? " The task may already have been created. Send the same request again "
-      : ` Task ${taskId} was created and is billed normally. Use this ID `,
-  );
-  return start === -1 ? error.message : error.message.slice(0, start);
+      ? SDK_RECOVERY_NOTES
+      : [` Task ${taskId} was created and is billed normally. Use this ID `];
+  for (const note of notes) {
+    const start = error.message.lastIndexOf(note);
+    if (start !== -1) return error.message.slice(0, start);
+  }
+  return error.message;
 }
 
 /** The server's own sentence, without the SDK's "this key lacks the … permission (…)" around it. */
@@ -1282,6 +1293,62 @@ function submissionError(
     error,
     { idempotencyKey, ...extra },
     `${action === undefined ? "" : `${action} `}When you repeat this request, pass the same idempotencyKey with unchanged arguments: if an earlier attempt was accepted, the server returns its task instead of creating a second one.`,
+  );
+}
+
+/**
+ * A paid rewrite that brought no result. Its key does not behave like a task's: a finished rewrite is
+ * returned for it without a second charge, but it answers 409 while the first one runs and for good
+ * once that one failed. Rewrites are sent once, so the last answer is the whole story.
+ */
+function rewriteError(error: unknown, idempotencyKey: string): CallToolResult {
+  const reason = error instanceof SparkRayApiError ? error.reason : undefined;
+  if (reason === "ENHANCEMENT_FAILED")
+    return toolError(
+      error,
+      { idempotencyKey },
+      "Nothing was charged, and this idempotencyKey is used up. To try again, call sparkray_prompt_enhance without idempotencyKey, or with a new one.",
+    );
+  if (reason === "CONTENT_REJECTED")
+    return toolError(
+      error,
+      { idempotencyKey },
+      "Nothing was charged, and this idempotencyKey is used up. Change the prompt with the user, then call sparkray_prompt_enhance without idempotencyKey, or with a new one.",
+    );
+  // Answered before the key is looked at: it is not used up, and may even hold a finished rewrite.
+  if (reason === "ENHANCEMENT_UNAVAILABLE")
+    return toolError(
+      error,
+      { idempotencyKey },
+      "This call was not charged: rewrites are unavailable at the moment. Try again later with the same idempotencyKey and unchanged arguments; if an earlier call already finished this rewrite, it is returned without a second charge.",
+    );
+  if (error instanceof SparkRayApiError && error.status === 409)
+    return toolError(
+      error,
+      {
+        // The server's sentence is about a request that differs, which is not what happened here.
+        error: "a rewrite with this idempotencyKey is still running, or it failed without a charge",
+        idempotencyKey,
+        outcomeUnknown: true,
+      },
+      "Wait two minutes, then call sparkray_prompt_enhance once more with the same idempotencyKey and unchanged arguments: a finished rewrite is returned without a second charge. Only if that call gets this answer again did the first rewrite fail without a charge; then call without idempotencyKey, or with a new one.",
+    );
+  if (error instanceof TypeError || (isRefusal(error) && !submissionRepeatable(error)))
+    return toolError(
+      error,
+      { idempotencyKey },
+      "This call was refused and not charged. Correct what the error names, then call sparkray_prompt_enhance again.",
+    );
+  if (isRefusal(error))
+    return toolError(
+      error,
+      { idempotencyKey },
+      `${errorAction(error) ?? "This call was refused and not charged."} When you repeat this rewrite, pass the same idempotencyKey with unchanged arguments: if an earlier call already finished it, it is returned without a second charge.`,
+    );
+  return toolError(
+    error,
+    { idempotencyKey, outcomeUnknown: true },
+    "No usable answer came back, so the rewrite may already be done and charged. Call sparkray_prompt_enhance again with the same idempotencyKey and unchanged arguments, never with a new key: a finished rewrite is returned without a second charge.",
   );
 }
 
@@ -2880,7 +2947,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           try {
             return jsonResult(await client.enhancePrompt(input, { signal: ctx.mcpReq.signal, idempotencyKey }));
           } catch (error) {
-            return submissionError(error, idempotencyKey);
+            return rewriteError(error, idempotencyKey);
           }
         },
       );

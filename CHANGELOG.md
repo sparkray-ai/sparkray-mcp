@@ -6,7 +6,8 @@
 - A high-cost create whose response was lost after the web confirmation was used can be repeated
   with the same `confirmation_token` and `idempotencyKey` without a second approval. The server
   process remembers the confirmations it has just used, per caller, for ten minutes.
-- `taskMayExist: true` on a create, retry or prompt-enhance error that leaves the outcome open.
+- `taskMayExist: true` on a create or retry error that leaves the outcome open, and
+  `outcomeUnknown: true` on such an error of `sparkray_prompt_enhance`.
 
 ### Changed
 - Every answer of the spending confirmation flow (required, not approved, expired, already used,
@@ -16,10 +17,13 @@
 - A create that returns a task which has already failed, expired or been canceled says so instead of
   "Accepted".
 - Errors from `sparkray_task_get` and `sparkray_task_wait` carry `taskId` and say the task itself is
-  unaffected; `sparkray_prompt_enhance` errors carry `idempotencyKey`.
+  unaffected.
+- `sparkray_prompt_enhance` errors carry `idempotencyKey` and say what to do with it: repeat the call
+  with the same key after a lost answer, wait and repeat once after a 409, and use a new key after a
+  rewrite that failed or was declined without a charge.
 - With an SDK that reports on every attempt of a create, `taskMayExist` also covers a refusal that
-  follows a lost answer, and the SDK's own recovery advice is left out of `error`, so `action` and
-  `nextSteps` are the only instructions.
+  follows a lost answer. The recovery advice such an SDK adds to a failed create, retry or rewrite is
+  left out of `error`, so `action` and `nextSteps` are the only instructions.
 
 ### Fixed
 - An unverified email address and a model that is not available on the account are no longer reported

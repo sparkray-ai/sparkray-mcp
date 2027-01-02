@@ -754,23 +754,130 @@ void test("a failed read while waiting keeps the task id and never suggests crea
   }
 });
 
-void test("a paid rewrite whose answer is lost returns its key", async () => {
-  const api = backend();
+const ENHANCE = "sparkray_prompt_enhance";
+
+/** The rewrite route with its real key rules; `answer` stands in for one request when it is set. */
+function rewriteBackend() {
+  const rewrites = new Map<string, "running" | "failed" | "done">();
+  const state = { charges: 0, sent: 0, lose: false, answer: undefined as (() => Response) | undefined };
+  const fail = (status: number, msg: string, reason?: string, code = status): Response =>
+    Response.json({ code, msg, data: reason === undefined ? null : { reason } }, { status });
   const client = new SparkRayClient({
     apiKey: "sk-sr-test_0000",
     apiBaseUrl: "http://127.0.0.1:4030",
-    fetch: async (input) => {
+    retryBaseDelayMs: 1,
+    fetch: async (input, init) => {
       if (String(input).endsWith("/console/v1/catalog/prompt-enhance"))
         return envelope({ available: true, maxCostUsd: "0.01" });
-      throw new TypeError("fetch failed");
+      state.sent += 1;
+      if (state.answer) return state.answer();
+      const key = new Headers(init?.headers).get("idempotency-key") ?? "";
+      const known = rewrites.get(key);
+      if (known === "running" || known === "failed")
+        return fail(409, "request does not match the saved operation", "CONFLICT");
+      if (known === undefined) {
+        rewrites.set(key, "done");
+        state.charges += 1;
+      }
+      if (state.lose) throw new TypeError("fetch failed");
+      return envelope({ prompt: "Sunrise", costUsd: "0.001", taskId: "sr_r", settled: true, replayed: known === "done" });
     },
   });
-  const connection = await direct(api, { client }, true);
+  return { rewrites, state, fail, client };
+}
+
+void test("a rewrite that brought no result gets one instruction that fits what happened to its key", async () => {
+  const { state, fail, client } = rewriteBackend();
+  const connection = await direct(backend(), { client }, true);
+  const newKey = /^Nothing was charged, and this idempotencyKey is used up\..*without idempotencyKey, or with a new one\.$/;
+  const sameKey = /with the same idempotencyKey and unchanged arguments/;
+  const lost = /^No usable answer came back, so the rewrite may already be done and charged\./;
   try {
-    const result = await connection.call("sparkray_prompt_enhance", { prompt: "sun" });
-    assert.equal(result.taskMayExist, true);
-    assert.equal(typeof result.idempotencyKey, "string");
-    assert.match(String(result.action), /same idempotencyKey/);
+    for (const [name, answer, error, action, unknown] of [
+      ["failed", () => fail(503, "Prompt enhancement failed. You were not charged.", "ENHANCEMENT_FAILED", 50302), /^Prompt enhancement failed\. You were not charged\.$/, newKey, false],
+      ["rejected", () => fail(400, "This prompt could not be enhanced. You were not charged.", "CONTENT_REJECTED"), /^This prompt could not be enhanced\. You were not charged\.$/, newKey, false],
+      ["unavailable", () => fail(503, "prompt enhancement is unavailable", "ENHANCEMENT_UNAVAILABLE"), /^prompt enhancement is unavailable\.?$/, /^This call was not charged.*same idempotencyKey/, false],
+      ["409", () => fail(409, "request does not match the saved operation", "CONFLICT"), /^a rewrite with this idempotencyKey is still running, or it failed without a charge$/, /^Wait two minutes.*same idempotencyKey.*Only if that call gets this answer again/, true],
+      ["connection lost", () => { throw new TypeError("fetch failed"); }, /^[^.]+\.?$/, lost, true],
+      ["408", () => fail(408, "request timeout"), /^request timeout\.?$/, lost, true],
+      ["other 5xx", () => fail(503, "could not settle prompt enhancement"), /^could not settle prompt enhancement\.?$/, lost, true],
+      ["unreadable success", () => new Response("<html>", { status: 200 }), /./, lost, true],
+      ["402", () => fail(402, "insufficient balance to enhance prompt", undefined, 40201), /^insufficient balance to enhance prompt\.?$/, /^The USD balance is too low.*same idempotencyKey/, false],
+      ["400", () => fail(400, "unsupported look"), /^unsupported look\.?$/, /^This call was refused and not charged\. Correct what the error names/, false],
+    ] as const) {
+      state.answer = answer;
+      state.sent = 0;
+      const result = await connection.call(ENHANCE, { prompt: "sun", idempotencyKey: "key_rewrite" });
+      assert.match(String(result.error), error, name);
+      assert.match(String(result.action), action, name);
+      assert.equal(result.idempotencyKey, "key_rewrite", name);
+      assert.equal(result.outcomeUnknown, unknown ? true : undefined, name);
+      assert.equal(result.nextSteps, undefined, name);
+      assert.equal(state.sent, 1, `${name}: a rewrite is sent once`);
+
+      // It is not a generation task, and the SDK's own advice is not repeated.
+      const body = JSON.stringify(result);
+      assert.doesNotMatch(body, /sparkray_task|taskMayExist|taskId|[Tt]he task/, name);
+      assert.doesNotMatch(String(result.error), /key_rewrite|[Ss]end the same request|new idempotency key/, name);
+      if (action === lost) {
+        assert.match(String(result.action), sameKey, name);
+        assert.doesNotMatch(body, /not charged|[Nn]othing was charged|a new one/, name);
+      }
+      if (action === newKey) assert.doesNotMatch(body, /same idempotencyKey|may already/, name);
+    }
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("following the instructions after a lost or running rewrite never pays twice", async () => {
+  const { rewrites, state, client } = rewriteBackend();
+  const connection = await direct(backend(), { client }, true);
+  try {
+    state.lose = true;
+    const lost = await connection.call(ENHANCE, { prompt: "sun" });
+    assert.equal(lost.outcomeUnknown, true);
+    state.lose = false;
+    const args = { prompt: "sun", idempotencyKey: lost.idempotencyKey };
+    rewrites.set(String(lost.idempotencyKey), "running");
+    assert.match(String((await connection.call(ENHANCE, args)).action), /^Wait two minutes/);
+    rewrites.set(String(lost.idempotencyKey), "done");
+    const found = await connection.call(ENHANCE, args);
+    assert.equal(found.prompt, "Sunrise");
+    assert.equal(found.replayed, true);
+    assert.equal(state.charges, 1);
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("the recovery advice a newer SDK adds to a failed rewrite is left out of the error", async () => {
+  const { client } = rewriteBackend();
+  const connection = await direct(backend(), { client }, true);
+  const conflict = new SparkRayApiError(
+    "request does not match the saved operation. A rewrite with idempotency key key_sdk is still running, or it failed without a charge. If it failed, use a new key to try again.",
+    { status: 409, code: 409, reason: "CONFLICT" },
+  );
+  const failed = new SparkRayApiError(
+    "Prompt enhancement failed. You were not charged. Use a new idempotency key to try again.",
+    { status: 503, code: 50302, reason: "ENHANCEMENT_FAILED" },
+  );
+  const lost = new SparkRayTransportError(
+    "network request failed. The rewrite may already be done and charged. Send the same request again with idempotency key key_sdk: a finished rewrite is returned without a second charge, and a 409 means it is still running or it failed without a charge.",
+  );
+  try {
+    for (const [error, outcomeUnknown, expected] of [
+      [conflict, true, "a rewrite with this idempotencyKey is still running, or it failed without a charge"],
+      [conflict, false, "a rewrite with this idempotencyKey is still running, or it failed without a charge"],
+      [failed, false, "Prompt enhancement failed. You were not charged."],
+      [lost, true, "network request failed."],
+    ] as const) {
+      client.enhancePrompt = () =>
+        Promise.reject(Object.assign(error, { idempotencyKey: "key_sdk", outcomeUnknown }));
+      const result = await connection.call(ENHANCE, { prompt: "sun", idempotencyKey: "key_sdk" });
+      assert.equal(result.error, expected);
+      assert.equal(result.outcomeUnknown, error === failed ? undefined : true);
+    }
   } finally {
     await connection.close();
   }
