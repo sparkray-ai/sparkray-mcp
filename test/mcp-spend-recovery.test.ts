@@ -599,13 +599,14 @@ void test("a refusal that may follow a lost attempt keeps the key, and an unread
     api.state.createAnswers = [
       unifiedError(429, "rate_limit_exceeded", "rate limit exceeded"),
       unifiedError(503, "service_unavailable", "pricing is temporarily unavailable; please retry shortly"),
+      unifiedError(408, "request_timeout", "request timeout"),
       Response.json({ ok: true }),
       unifiedError(400, "invalid_request", "prompt is too long"),
     ];
     const limited = await connection.call(CREATE, args);
     assert.equal(limited.taskMayExist, undefined);
     assert.match(String(limited.action), /^Rate limited\..*pass the same idempotencyKey/);
-    for (const open of ["5xx", "unreadable"]) {
+    for (const open of ["5xx", "408", "unreadable"]) {
       const result = await connection.call(CREATE, args);
       assert.equal(result.taskMayExist, true, open);
       assert.equal(typeof result.idempotencyKey, "string", open);
