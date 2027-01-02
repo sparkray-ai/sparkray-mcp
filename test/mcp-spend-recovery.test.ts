@@ -739,7 +739,11 @@ void test("an SDK that has seen every attempt decides whether the task may exist
     const settled = await fail(price(), false);
     assert.equal(settled.taskMayExist, undefined);
     assert.match(String(settled.action), /^The price went up after the quote, so this request was refused and not charged\./);
-    assert.doesNotMatch(String(settled.action), /sparkray_tasks_list/);
+    assert.match(
+      String(settled.action),
+      /If an earlier call with this idempotencyKey got no answer, first wait a minute and look for its task with sparkray_tasks_list\. Otherwise quote again/,
+    );
+    assert.doesNotMatch(String(settled.action), /may have created/);
     for (const refused of [lostBefore, settled])
       assert.doesNotMatch(JSON.stringify(refused), /[Nn]othing was|expectedCost|same idempotencyKey/);
     const stopped = await fail(new SparkRayTransportError("request was cancelled"), false);
