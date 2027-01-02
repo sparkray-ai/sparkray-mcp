@@ -1,6 +1,8 @@
 # SparkRay MCP server
 
 [![SparkRay MCP server](https://glama.ai/mcp/servers/sparkray-ai/sparkray-mcp/badge)](https://glama.ai/mcp/servers/sparkray-ai/sparkray-mcp)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-sparkray-ai-sparkray-mcp-9d13e37e/badge.svg)](https://www.tensorblock.co/mcp/servers/github-sparkray-ai-sparkray-mcp-9d13e37e)
+
 
 `@sparkray/mcp` is the official [Model Context Protocol](https://modelcontextprotocol.io) server for
 [SparkRay](https://sparkray.ai). It lets an AI client such as Claude Code, Cursor or Cline browse the
