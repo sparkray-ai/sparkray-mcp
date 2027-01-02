@@ -1123,6 +1123,7 @@ const SDK_RECOVERY_NOTES = [
   " A rewrite with idempotency key ",
   " Use a new idempotency key to try again.",
   " This request was not charged. Quote again, ",
+  " An earlier attempt got no answer and may have created the task. Wait a minute, then ",
 ] as const;
 
 /**
@@ -1151,6 +1152,9 @@ function errorMessage(error: unknown): string {
   return /^this key lacks the \S+ permission \((.*)\)$/s.exec(message)?.[1] ?? message;
 }
 
+const CONFIRM_NEW_PRICE =
+  "quote again, show the user the new USD amount and ask again. Only if the user confirms that amount, call the tool without confirmation_token and with a new idempotencyKey (or none); never resubmit automatically at a higher price.";
+
 /** What the model should do next for each class of failure. */
 function errorAction(error: unknown): string | undefined {
   if (error instanceof SparkRayQuoteUnusableError)
@@ -1160,7 +1164,7 @@ function errorAction(error: unknown): string | undefined {
   if (error instanceof SparkRayWaitTimeoutError)
     return `Task ${error.taskId} still exists and keeps running (and is billed normally). Resume waiting with sparkray_task_wait or sparkray_task_get for this taskId; never create the task again.`;
   if (error instanceof SparkRayPriceChangedError)
-    return "Nothing was created: the price went up after the quote, and nothing was charged. Do not repeat this call: its idempotencyKey may be used up. Quote again, show the user the new USD amount and ask again. Only if the user confirms that amount, call the tool without confirmation_token and with a new idempotencyKey (or none); never resubmit automatically at a higher price.";
+    return `The price went up after the quote, so this request was refused and not charged. Do not repeat this call: its idempotencyKey may be used up. Instead, ${CONFIRM_NEW_PRICE}`;
   if (isTooLarge(error))
     return "The request or file is too large, so nothing was created or charged. Do not repeat this call unchanged. Use a smaller file, or upload large media with sparkray_upload_file or sparkray_file_import and put the returned sparkray:// reference in the model input.";
   if (error instanceof SparkRayIdempotencyConflictError)
@@ -1250,6 +1254,16 @@ function isRefusal(error: unknown): boolean {
   );
 }
 
+/** What a newer SDK says about all attempts of a submission. The pinned one says nothing. */
+function reportedOutcomeUnknown(error: unknown): boolean | undefined {
+  return error !== null &&
+    typeof error === "object" &&
+    "outcomeUnknown" in error &&
+    typeof error.outcomeUnknown === "boolean"
+    ? error.outcomeUnknown
+    : undefined;
+}
+
 /**
  * Whether a failed paid submission may still have been accepted. A newer SDK says so itself, having
  * seen every attempt. Otherwise the last answer decides: arguments the SDK rejects locally
@@ -1257,16 +1271,7 @@ function isRefusal(error: unknown): boolean {
  * cancellation, a 408, a 5xx or an unreadable success leaves the question open.
  */
 function submissionOutcomeUnknown(error: unknown): boolean {
-  // The server looks for the key's task before it compares the price: there is none.
-  if (error instanceof SparkRayPriceChangedError) return false;
-  if (
-    error !== null &&
-    typeof error === "object" &&
-    "outcomeUnknown" in error &&
-    typeof error.outcomeUnknown === "boolean"
-  )
-    return error.outcomeUnknown;
-  return !isRefusal(error) && !(error instanceof TypeError);
+  return reportedOutcomeUnknown(error) ?? (!isRefusal(error) && !(error instanceof TypeError));
 }
 
 /** Whether sending the same request again under the same key is the way forward. */
@@ -1297,6 +1302,21 @@ function submissionError(
     );
   }
   const action = errorAction(error);
+  const reported = reportedOutcomeUnknown(error);
+  // A final refusal says nothing about an attempt before it that got no answer, except a 413: the same
+  // request is too large each time.
+  if (isFinalRefusal(error) && !isTooLarge(error) && reported !== false) {
+    const lost = reported
+      ? "An earlier attempt of this call got no usable answer and may have created the task."
+      : "If an earlier attempt of this call got no answer, it may have created the task.";
+    return toolError(
+      error,
+      { idempotencyKey, ...(reported ? { taskMayExist: true } : {}), ...extra },
+      error instanceof SparkRayPriceChangedError
+        ? `${lost} Do not repeat this call. Wait a minute, then look for a task of this request with sparkray_tasks_list and use that one. Only if there is none or it failed: the price went up after the quote, so ${CONFIRM_NEW_PRICE}`
+        : `${action} ${lost} Look for it with sparkray_tasks_list before you create another one.`,
+    );
+  }
   if (submissionOutcomeUnknown(error)) {
     return toolError(
       error,
@@ -1304,9 +1324,7 @@ function submissionError(
       // Its own action already says that a task may exist, and to look for it.
       error instanceof SparkRayIdempotencyConflictError
         ? action
-        : isFinalRefusal(error)
-          ? `${action} An earlier attempt got no usable answer: look with sparkray_tasks_list whether it created the task.`
-          : `${isRefusal(error) ? "Only the last attempt was refused; an earlier one got no usable answer" : "No usable answer came back"}, so the task may already have been created and be billed. Call this tool again with the same idempotencyKey and unchanged arguments - never a new key - and the server returns that task instead of creating a second one. sparkray_tasks_list also shows whether it exists.`,
+        : `${isRefusal(error) ? "Only the last attempt was refused; an earlier one got no usable answer" : "No usable answer came back"}, so the task may already have been created and be billed. Call this tool again with the same idempotencyKey and unchanged arguments - never a new key - and the server returns that task instead of creating a second one. sparkray_tasks_list also shows whether it exists.`,
     );
   }
   if (!submissionRepeatable(error)) return toolError(error, { idempotencyKey, ...extra }, action);

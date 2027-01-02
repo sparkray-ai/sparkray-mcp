@@ -250,8 +250,9 @@ Task creation and retry follow **quote → approval → create** and fail closed
      client's normal tool-approval prompt. The model is told never to choose or raise it itself.
    - There is no setting or argument that turns "cannot confirm" into "submit anyway".
 4. The create sends the quoted amount as `expectedCost`. If the price went up in between, the
-   server refuses (409) and nothing is created; the tool reports it and never resubmits at a higher
-   price. After you confirm the new amount, the model calls the tool with a new `idempotencyKey`.
+   server refuses that request (409) without charging it; the tool reports it and never resubmits at
+   a higher price. After you confirm the new amount, the model calls the tool with a new
+   `idempotencyKey`. If an earlier attempt may have created the task, it looks for that task first.
 
 | Client confirmations | Your action | Quote | Result |
 | --- | --- | --- | --- |
@@ -313,7 +314,7 @@ next. Quote the `requestId` when you contact support.
 | 403 email not verified | Verify the account's email address on sparkray.ai; the key is fine |
 | 403 model not available on this account | Pick another model; the key is fine |
 | 402 insufficient balance / spend cap | Top up the balance / raise the cap in the console |
-| 409 price changed | Quote again and ask again, then use a new `idempotencyKey`; never resubmit automatically |
+| 409 price changed | If an earlier attempt may have got no answer, look for its task first. Otherwise quote again and ask again, then use a new `idempotencyKey`; never resubmit automatically |
 | 409 idempotency key reused | Look for the original task first; use a new key only when there is none or another paid task is wanted |
 | 413 request or file too large | Do not repeat it unchanged; upload large media and use the returned `sparkray://` reference |
 | 429 too many active tasks | Wait for a running task to finish |

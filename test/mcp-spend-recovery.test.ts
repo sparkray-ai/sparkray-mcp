@@ -719,7 +719,7 @@ void test("an SDK that has seen every attempt decides whether the task may exist
       true,
     );
     assert.equal(restricted.taskMayExist, true);
-    assert.match(String(restricted.action), /Do not repeat this call\..*look with sparkray_tasks_list/);
+    assert.match(String(restricted.action), /Do not repeat this call\..*may have created the task\. Look for it with sparkray_tasks_list/);
     assert.doesNotMatch(String(restricted.action), /same idempotencyKey/);
 
     const conflict = await fail(
@@ -733,13 +733,15 @@ void test("an SDK that has seen every attempt decides whether the task may exist
     assert.match(String(conflict.action), /Look for that task first/);
     assert.doesNotMatch(String(conflict.action), /Call this tool again/);
 
-    // The key's task is looked up before the price is compared, so this answer covers every attempt.
-    for (const outcomeUnknown of [true, false]) {
-      const refusedPrice = await fail(price(), outcomeUnknown);
-      assert.equal(refusedPrice.taskMayExist, undefined);
-      assert.match(String(refusedPrice.action), /^Nothing was created: the price went up/);
-      assert.doesNotMatch(JSON.stringify(refusedPrice), /expectedCost|same idempotencyKey/);
-    }
+    const lostBefore = await fail(price(), true);
+    assert.equal(lostBefore.taskMayExist, true);
+    assert.match(String(lostBefore.action), /^An earlier attempt of this call got no usable answer and may have created the task\./);
+    const settled = await fail(price(), false);
+    assert.equal(settled.taskMayExist, undefined);
+    assert.match(String(settled.action), /^The price went up after the quote, so this request was refused and not charged\./);
+    assert.doesNotMatch(String(settled.action), /sparkray_tasks_list/);
+    for (const refused of [lostBefore, settled])
+      assert.doesNotMatch(JSON.stringify(refused), /[Nn]othing was|expectedCost|same idempotencyKey/);
     const stopped = await fail(new SparkRayTransportError("request was cancelled"), false);
     assert.equal(stopped.taskMayExist, undefined);
     assert.match(String(stopped.action), /same idempotencyKey/);
@@ -774,7 +776,12 @@ void test("a refusal that cannot succeed is final on both dialects: sent once, n
   const lost = () => {
     throw new TypeError("fetch failed: response lost");
   };
-  const price = /^Nothing was created: the price went up.*Do not repeat this call.*Quote again, show the user the new USD amount and ask again.*new idempotencyKey/;
+  const price = /^The price went up after the quote, so this request was refused and not charged\. Do not repeat this call.*quote again, show the user the new USD amount and ask again.*new idempotencyKey/;
+  // The pinned SDK does not tell whether an earlier attempt got an answer, so the action leaves it open.
+  const lostNote = NEWER_SDK
+    ? /An earlier attempt of this call got no usable answer and may have created the task\./
+    : /If an earlier attempt of this call got no answer, it may have created the task\./;
+  const lookFirst = /created the task\. Do not repeat this call\. Wait a minute, then look for .* with sparkray_tasks_list .*Only if there is none or it failed: .*quote again, show .*new idempotencyKey/;
   const large = /nothing was created or charged\. Do not repeat this call unchanged\..*sparkray:\/\/ reference/;
   const model = /^This model is not available on this account\. Do not repeat this call\./;
   const email = /^The account's email address is not verified\. Do not repeat this call until/;
@@ -788,6 +795,9 @@ void test("a refusal that cannot succeed is final on both dialects: sent once, n
   const connection = await direct(backend(), { client });
   try {
     for (const [name, [tool, args], replies, error, action, reason] of [
+      ["/v1 model after a lost answer", create, [lost, unified(403, "permission_error", "forbidden", noModel, "MODEL_NOT_AVAILABLE")], /^This model isn't available on this account\.$/, model, "MODEL_NOT_AVAILABLE"],
+      ["envelope model after a lost answer", retry, [lost, job(403, 40303, noModel)], /^This model isn't available on this account\.$/, model, undefined],
+      ["envelope email after a 502", retry, [job(502, 502, "bad gateway"), job(403, 40310, "Please verify your email address before continuing.")], /^Please verify your email address before continuing\.$/, email, undefined],
       ["/v1 price", create, [unified(409, "invalid_request_error", "invalid_request", "review the updated price", "PRICE_CHANGED")], /^review the updated price\.?$/, price, "PRICE_CHANGED"],
       ["/v1 price after a lost answer", create, [lost, unified(409, "invalid_request_error", "invalid_request", "review the updated price")], /^review the updated price\.?$/, price, undefined],
       ["/v1 413", create, [unified(413, "invalid_request_error", "payload_too_large", "request body too large")], /^request body too large$/, large, undefined],
@@ -804,8 +814,11 @@ void test("a refusal that cannot succeed is final on both dialects: sent once, n
       sent = 0;
       const result = await connection.call(tool, args);
       assert.match(String(result.error), error, name);
-      assert.match(String(result.action), action, name);
-      assert.equal(result.taskMayExist, undefined, name);
+      const settled = action === large || tool === "sparkray_file_import" || (NEWER_SDK && replies.length === 1);
+      assert.match(String(result.action), action === price && !settled ? lookFirst : action, name);
+      assert.equal(lostNote.test(String(result.action)), !settled, name);
+      assert.equal(String(result.action).includes("sparkray_tasks_list"), !settled, name);
+      assert.equal(result.taskMayExist, NEWER_SDK && !settled ? true : undefined, name);
       assert.doesNotMatch(JSON.stringify(result), /same idempotencyKey|expectedCost/, name);
       if (args.idempotencyKey !== undefined) assert.equal(result.idempotencyKey, "key_used", name);
       // The pinned SDK does not read the reason of a /v1 error.

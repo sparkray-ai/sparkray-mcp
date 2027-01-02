@@ -24,7 +24,8 @@
 - A price change, a request that is too large (413), an unverified email address and a model that is not
   available on the account are reported as final: the `action` says not to repeat the call. After a
   price change it says to quote again, ask the user to confirm the new amount and use a new
-  `idempotencyKey`.
+  `idempotencyKey`. Unless the SDK reports that every earlier attempt was answered, a failed create or
+  retry also says to look for its task with `sparkray_tasks_list` first; a 413 does not need that.
 - With an SDK that reports on every attempt of a create, `taskMayExist` also covers a refusal that
   follows a lost answer. The recovery advice such an SDK adds to a failed create, retry or rewrite is
   left out of `error`, so `action` and `nextSteps` are the only instructions.
