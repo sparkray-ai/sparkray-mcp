@@ -21,6 +21,10 @@
 - `sparkray_prompt_enhance` errors carry `idempotencyKey` and say what to do with it: repeat the call
   with the same key after a lost answer, wait and repeat once after a 409, and use a new key after a
   rewrite that failed or was declined without a charge.
+- A price change, a request that is too large (413), an unverified email address and a model that is not
+  available on the account are reported as final: the `action` says not to repeat the call. After a
+  price change it says to quote again, ask the user to confirm the new amount and use a new
+  `idempotencyKey`.
 - With an SDK that reports on every attempt of a create, `taskMayExist` also covers a refusal that
   follows a lost answer. The recovery advice such an SDK adds to a failed create, retry or rewrite is
   left out of `error`, so `action` and `nextSteps` are the only instructions.
@@ -28,6 +32,8 @@
 ### Fixed
 - An unverified email address and a model that is not available on the account are no longer reported
   as a missing key permission, and a 402 with code `insufficient_balance` names the balance.
+- `sparkray_prompt_enhance` no longer says to wait and repeat when the key belongs to a different
+  rewrite (409 `IDEMPOTENCY_CONFLICT`).
 
 ## 0.2.0 — Unreleased
 

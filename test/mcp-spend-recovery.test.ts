@@ -9,6 +9,7 @@ import {
   SparkRayClient,
   SparkRayIdempotencyConflictError,
   SparkRayInsufficientBalanceError,
+  SparkRayPermissionError,
   SparkRayPriceChangedError,
   SparkRayTransportError,
 } from "@sparkray/sdk";
@@ -703,14 +704,23 @@ void test("an SDK that has seen every attempt decides whether the task may exist
   const balance = () =>
     new SparkRayInsufficientBalanceError("insufficient balance", { status: 402, code: 40201 });
   try {
-    for (const error of [price(), balance()]) {
-      const message = error.message;
-      const result = await fail(error, true);
-      assert.equal(result.error, `${message}.`);
-      assert.equal(result.taskMayExist, true);
-      assert.match(String(result.action), /^Only the last attempt was refused.*same idempotencyKey/);
-      assert.doesNotMatch(JSON.stringify(result), /[Nn]othing was created|expectedCost/);
-    }
+    const lowBalance = await fail(balance(), true);
+    assert.equal(lowBalance.error, "insufficient balance.");
+    assert.equal(lowBalance.taskMayExist, true);
+    assert.match(String(lowBalance.action), /^Only the last attempt was refused.*same idempotencyKey/);
+    assert.doesNotMatch(JSON.stringify(lowBalance), /[Nn]othing was created|expectedCost/);
+
+    const restricted = await fail(
+      new SparkRayPermissionError("This model isn't available on this account.", {
+        status: 403,
+        code: "forbidden",
+        kind: "forbidden",
+      }),
+      true,
+    );
+    assert.equal(restricted.taskMayExist, true);
+    assert.match(String(restricted.action), /Do not repeat this call\..*look with sparkray_tasks_list/);
+    assert.doesNotMatch(String(restricted.action), /same idempotencyKey/);
 
     const conflict = await fail(
       new SparkRayIdempotencyConflictError("use a new idempotency key for a different request", {
@@ -723,12 +733,99 @@ void test("an SDK that has seen every attempt decides whether the task may exist
     assert.match(String(conflict.action), /Look for that task first/);
     assert.doesNotMatch(String(conflict.action), /Call this tool again/);
 
-    const refusedPrice = await fail(price(), false);
-    assert.equal(refusedPrice.taskMayExist, undefined);
-    assert.match(String(refusedPrice.action), /^Nothing was created: the price went up/);
+    // The key's task is looked up before the price is compared, so this answer covers every attempt.
+    for (const outcomeUnknown of [true, false]) {
+      const refusedPrice = await fail(price(), outcomeUnknown);
+      assert.equal(refusedPrice.taskMayExist, undefined);
+      assert.match(String(refusedPrice.action), /^Nothing was created: the price went up/);
+      assert.doesNotMatch(JSON.stringify(refusedPrice), /expectedCost|same idempotencyKey/);
+    }
     const stopped = await fail(new SparkRayTransportError("request was cancelled"), false);
     assert.equal(stopped.taskMayExist, undefined);
     assert.match(String(stopped.action), /same idempotencyKey/);
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("a refusal that cannot succeed is final on both dialects: sent once, never to be repeated", async () => {
+  const answers: Array<() => Response> = [];
+  let sent = 0;
+  const client = new SparkRayClient({
+    apiKey: "sk-sr-test_0000",
+    apiBaseUrl: "http://127.0.0.1:4030",
+    retryBaseDelayMs: 1,
+    fetch: async (input, init) => {
+      const { pathname } = new URL(String(input));
+      if (init?.method !== "POST")
+        return Response.json({ taskId: "sr_old", model: MODEL, state: "failed", settled: true, input: ARGS.input });
+      if (pathname === "/api/v1/jobs/quote") return envelope({ model: MODEL, amountUsd: "0.05", currency: "USD" });
+      sent += 1;
+      return answers.shift()!();
+    },
+  });
+  const unified = (status: number, type: string, code: string, message: string, reason?: string) => () =>
+    Response.json(
+      { error: { message, type, code, param: null, ...(reason === undefined ? {} : { reason }) } },
+      { status },
+    );
+  const job = (status: number, code: number, msg: string) => () =>
+    Response.json({ code, msg, data: null, request_id: "req_stub" }, { status });
+  const lost = () => {
+    throw new TypeError("fetch failed: response lost");
+  };
+  const price = /^Nothing was created: the price went up.*Do not repeat this call.*Quote again, show the user the new USD amount and ask again.*new idempotencyKey/;
+  const large = /nothing was created or charged\. Do not repeat this call unchanged\..*sparkray:\/\/ reference/;
+  const model = /^This model is not available on this account\. Do not repeat this call\./;
+  const email = /^The account's email address is not verified\. Do not repeat this call until/;
+  const noModel = "This model isn't available on this account.";
+  const create: [string, Json] = [CREATE, { ...ARGS, maxCostUsd: "1", idempotencyKey: "key_used" }];
+  const retry: [string, Json] = [
+    "sparkray_task_retry",
+    { taskId: "sr_old", maxCostUsd: "1", idempotencyKey: "key_used" },
+  ];
+  const fileImport: [string, Json] = ["sparkray_file_import", { url: "https://example.com/a.png" }];
+  const connection = await direct(backend(), { client });
+  try {
+    for (const [name, [tool, args], replies, error, action, reason] of [
+      ["/v1 price", create, [unified(409, "invalid_request_error", "invalid_request", "review the updated price", "PRICE_CHANGED")], /^review the updated price\.?$/, price, "PRICE_CHANGED"],
+      ["/v1 price after a lost answer", create, [lost, unified(409, "invalid_request_error", "invalid_request", "review the updated price")], /^review the updated price\.?$/, price, undefined],
+      ["/v1 413", create, [unified(413, "invalid_request_error", "payload_too_large", "request body too large")], /^request body too large$/, large, undefined],
+      ["/v1 413 after a lost answer", create, [lost, unified(413, "invalid_request_error", "payload_too_large", "request body too large")], /^request body too large$/, large, undefined],
+      ["/v1 model", create, [unified(403, "permission_error", "forbidden", noModel, "MODEL_NOT_AVAILABLE")], /^This model isn't available on this account\.$/, model, "MODEL_NOT_AVAILABLE"],
+      ["envelope price", retry, [job(409, 40901, "review the updated price")], /^review the updated price\.?$/, price, undefined],
+      ["envelope price after a lost answer", retry, [lost, job(409, 40901, "review the updated price")], /^review the updated price\.?$/, price, undefined],
+      ["envelope 413", retry, [job(413, 413, "request body too large")], /^request body too large$/, large, undefined],
+      ["envelope model", retry, [job(403, 40303, noModel)], /^This model isn't available on this account\.$/, model, undefined],
+      ["envelope email", fileImport, [job(403, 40310, "Please verify your email address before continuing.")], /^Please verify your email address before continuing\.$/, email, undefined],
+      ["envelope file too large", fileImport, [job(413, 413, "file too large")], /^file too large$/, large, undefined],
+    ] as const) {
+      answers.push(...replies);
+      sent = 0;
+      const result = await connection.call(tool, args);
+      assert.match(String(result.error), error, name);
+      assert.match(String(result.action), action, name);
+      assert.equal(result.taskMayExist, undefined, name);
+      assert.doesNotMatch(JSON.stringify(result), /same idempotencyKey|expectedCost/, name);
+      if (args.idempotencyKey !== undefined) assert.equal(result.idempotencyKey, "key_used", name);
+      // The pinned SDK does not read the reason of a /v1 error.
+      if (NEWER_SDK) assert.equal(result.reason, reason, name);
+      assert.equal(sent, replies.length, `${name}: the refusal is not repeated`);
+    }
+
+    // With the reason, the sentence is free to change.
+    if (NEWER_SDK) {
+      answers.push(unified(403, "permission_error", "forbidden", "not offered here", "MODEL_NOT_AVAILABLE"));
+      assert.match(String((await connection.call(...create)).action), model);
+    }
+
+    // A rate limit is still repeated by the SDK, with the same key.
+    sent = 0;
+    answers.push(unified(429, "rate_limit_error", "rate_limit_exceeded", "rate limit exceeded"), () =>
+      Response.json({ taskId: "sr_new", model: MODEL, state: "queued", estimatedCost: "0.05" }, { status: 202 }),
+    );
+    assert.equal((await connection.call(...create)).taskId, "sr_new");
+    assert.equal(sent, 2);
   } finally {
     await connection.close();
   }
@@ -798,6 +895,7 @@ void test("a rewrite that brought no result gets one instruction that fits what 
       ["rejected", () => fail(400, "This prompt could not be enhanced. You were not charged.", "CONTENT_REJECTED"), /^This prompt could not be enhanced\. You were not charged\.$/, newKey, false],
       ["unavailable", () => fail(503, "prompt enhancement is unavailable", "ENHANCEMENT_UNAVAILABLE"), /^prompt enhancement is unavailable\.?$/, /^This call was not charged.*same idempotencyKey/, false],
       ["409", () => fail(409, "request does not match the saved operation", "CONFLICT"), /^a rewrite with this idempotencyKey is still running, or it failed without a charge$/, /^Wait two minutes.*same idempotencyKey.*Only if that call gets this answer again/, true],
+      ["413", () => fail(413, "request body too large"), /^request body too large$/, /Do not repeat this call unchanged/, false],
       ["connection lost", () => { throw new TypeError("fetch failed"); }, /^[^.]+\.?$/, lost, true],
       ["408", () => fail(408, "request timeout"), /^request timeout\.?$/, lost, true],
       ["other 5xx", () => fail(503, "could not settle prompt enhancement"), /^could not settle prompt enhancement\.?$/, lost, true],
@@ -825,6 +923,16 @@ void test("a rewrite that brought no result gets one instruction that fits what 
       }
       if (action === newKey) assert.doesNotMatch(body, /same idempotencyKey|may already/, name);
     }
+
+    // The same status, but the key holds a finished rewrite of something else.
+    state.answer = () => fail(409, "use a new idempotency key for a different request", "IDEMPOTENCY_CONFLICT");
+    state.sent = 0;
+    const other = await connection.call(ENHANCE, { prompt: "sun", idempotencyKey: "key_rewrite" });
+    assert.equal(other.reason, "IDEMPOTENCY_CONFLICT");
+    assert.equal(other.outcomeUnknown, undefined);
+    assert.match(String(other.action), /different rewrite.*Do not repeat it with this key.*without idempotencyKey, or with a new one\.$/);
+    assert.doesNotMatch(String(other.action), /Wait two minutes|same idempotencyKey/);
+    assert.equal(state.sent, 1);
   } finally {
     await connection.close();
   }

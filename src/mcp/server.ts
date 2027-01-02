@@ -1083,8 +1083,9 @@ function errorIdentifier(error: unknown, field: "taskId" | "idempotencyKey"): st
 }
 
 /**
- * 403s that say nothing about the key. Changing its permissions does not help with either, and
- * `/v1/tasks` reports the second one only as `forbidden` plus this sentence.
+ * 403s that say nothing about the key. Changing its permissions does not help with either. On
+ * `/v1/tasks` the second one is a `forbidden` with a reason; an older server sends no reason and the
+ * pinned SDK does not read it, so the sentence counts too.
  */
 function accountRestriction(
   error: unknown,
@@ -1093,11 +1094,26 @@ function accountRestriction(
   if (error.code === 40310) return "email_not_verified";
   if (
     error.code === 40303 ||
+    error.reason === "MODEL_NOT_AVAILABLE" ||
     (error.code === "forbidden" &&
       error.message.toLowerCase().includes("model isn't available on this account"))
   )
     return "model_unavailable";
   return undefined;
+}
+
+/** A 413 from the API or from the file storage. The pinned SDK has no class for it. */
+function isTooLarge(error: unknown): boolean {
+  return error instanceof SparkRayError && "status" in error && error.status === 413;
+}
+
+/** Refusals that the same call gets every time. */
+function isFinalRefusal(error: unknown): boolean {
+  return (
+    error instanceof SparkRayPriceChangedError ||
+    isTooLarge(error) ||
+    accountRestriction(error) !== undefined
+  );
 }
 
 /** How a newer SDK begins the way out it appends to a failed create or a failed rewrite. */
@@ -1106,6 +1122,7 @@ const SDK_RECOVERY_NOTES = [
   " The rewrite may already be done and charged. Send the same request again ",
   " A rewrite with idempotency key ",
   " Use a new idempotency key to try again.",
+  " This request was not charged. Quote again, ",
 ] as const;
 
 /**
@@ -1143,7 +1160,9 @@ function errorAction(error: unknown): string | undefined {
   if (error instanceof SparkRayWaitTimeoutError)
     return `Task ${error.taskId} still exists and keeps running (and is billed normally). Resume waiting with sparkray_task_wait or sparkray_task_get for this taskId; never create the task again.`;
   if (error instanceof SparkRayPriceChangedError)
-    return "Nothing was created: the price went up after the quote. Quote again, show the user the new USD amount and ask again; never resubmit automatically at a higher price.";
+    return "Nothing was created: the price went up after the quote, and nothing was charged. Do not repeat this call: its idempotencyKey may be used up. Quote again, show the user the new USD amount and ask again. Only if the user confirms that amount, call the tool without confirmation_token and with a new idempotencyKey (or none); never resubmit automatically at a higher price.";
+  if (isTooLarge(error))
+    return "The request or file is too large, so nothing was created or charged. Do not repeat this call unchanged. Use a smaller file, or upload large media with sparkray_upload_file or sparkray_file_import and put the returned sparkray:// reference in the model input.";
   if (error instanceof SparkRayIdempotencyConflictError)
     return "This idempotencyKey already belongs to an earlier request, so a task created with it may exist and be billed. Look for that task first with sparkray_tasks_list (or in the SparkRay console) and use its result when it is what the user asked for. A quote that changed between two attempts is enough to cause this. Use a new idempotencyKey only when that task does not exist, or when the user approves one more paid task.";
   if (error instanceof SparkRayPricingUnavailableError)
@@ -1158,9 +1177,9 @@ function errorAction(error: unknown): string | undefined {
   if (error instanceof SparkRayPaymentRequiredError)
     return "The request needs payment that is not available. Check the balance with sparkray_balance_get.";
   if (accountRestriction(error) === "email_not_verified")
-    return "The account's email address is not verified. The user has to verify it on sparkray.ai first; changing the API key's permissions or topping up does not help.";
+    return "The account's email address is not verified. Do not repeat this call until the user has verified it on sparkray.ai; changing the API key's permissions or topping up does not help.";
   if (accountRestriction(error) === "model_unavailable")
-    return "This model is not available on this account. Pick another model with sparkray_models_list; changing the API key's permissions or topping up does not help.";
+    return "This model is not available on this account. Do not repeat this call. Pick another model with sparkray_models_list; changing the API key's permissions or topping up does not help.";
   if (error instanceof SparkRayPermissionError)
     return error.kind === "missing_capability"
       ? "This API key lacks the permission for this tool. The user can create a key with that permission in the SparkRay console; topping up does not help."
@@ -1238,6 +1257,8 @@ function isRefusal(error: unknown): boolean {
  * cancellation, a 408, a 5xx or an unreadable success leaves the question open.
  */
 function submissionOutcomeUnknown(error: unknown): boolean {
+  // The server looks for the key's task before it compares the price: there is none.
+  if (error instanceof SparkRayPriceChangedError) return false;
   if (
     error !== null &&
     typeof error === "object" &&
@@ -1251,7 +1272,7 @@ function submissionOutcomeUnknown(error: unknown): boolean {
 /** Whether sending the same request again under the same key is the way forward. */
 function submissionRepeatable(error: unknown): boolean {
   // The key belongs to a different request, so repeating this one is refused every time.
-  if (error instanceof SparkRayIdempotencyConflictError) return false;
+  if (error instanceof SparkRayIdempotencyConflictError || isFinalRefusal(error)) return false;
   if (submissionOutcomeUnknown(error)) return true;
   return !(
     error instanceof TypeError ||
@@ -1283,7 +1304,9 @@ function submissionError(
       // Its own action already says that a task may exist, and to look for it.
       error instanceof SparkRayIdempotencyConflictError
         ? action
-        : `${isRefusal(error) ? "Only the last attempt was refused; an earlier one got no usable answer" : "No usable answer came back"}, so the task may already have been created and be billed. Call this tool again with the same idempotencyKey and unchanged arguments - never a new key - and the server returns that task instead of creating a second one. sparkray_tasks_list also shows whether it exists.`,
+        : isFinalRefusal(error)
+          ? `${action} An earlier attempt got no usable answer: look with sparkray_tasks_list whether it created the task.`
+          : `${isRefusal(error) ? "Only the last attempt was refused; an earlier one got no usable answer" : "No usable answer came back"}, so the task may already have been created and be billed. Call this tool again with the same idempotencyKey and unchanged arguments - never a new key - and the server returns that task instead of creating a second one. sparkray_tasks_list also shows whether it exists.`,
     );
   }
   if (!submissionRepeatable(error)) return toolError(error, { idempotencyKey, ...extra }, action);
@@ -1322,6 +1345,13 @@ function rewriteError(error: unknown, idempotencyKey: string): CallToolResult {
       { idempotencyKey },
       "This call was not charged: rewrites are unavailable at the moment. Try again later with the same idempotencyKey and unchanged arguments; if an earlier call already finished this rewrite, it is returned without a second charge.",
     );
+  // Only a finished rewrite answers this, and it was made from another prompt or setting.
+  if (reason === "IDEMPOTENCY_CONFLICT")
+    return toolError(
+      error,
+      { idempotencyKey },
+      "This call was not charged: this idempotencyKey belongs to a different rewrite that is already finished. Do not repeat it with this key. Call sparkray_prompt_enhance without idempotencyKey, or with a new one.",
+    );
   if (error instanceof SparkRayApiError && error.status === 409)
     return toolError(
       error,
@@ -1333,6 +1363,7 @@ function rewriteError(error: unknown, idempotencyKey: string): CallToolResult {
       },
       "Wait two minutes, then call sparkray_prompt_enhance once more with the same idempotencyKey and unchanged arguments: a finished rewrite is returned without a second charge. Only if that call gets this answer again did the first rewrite fail without a charge; then call without idempotencyKey, or with a new one.",
     );
+  if (isFinalRefusal(error)) return toolError(error, { idempotencyKey });
   if (error instanceof TypeError || (isRefusal(error) && !submissionRepeatable(error)))
     return toolError(
       error,

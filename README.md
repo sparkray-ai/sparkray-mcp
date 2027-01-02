@@ -251,7 +251,7 @@ Task creation and retry follow **quote → approval → create** and fail closed
    - There is no setting or argument that turns "cannot confirm" into "submit anyway".
 4. The create sends the quoted amount as `expectedCost`. If the price went up in between, the
    server refuses (409) and nothing is created; the tool reports it and never resubmits at a higher
-   price.
+   price. After you confirm the new amount, the model calls the tool with a new `idempotencyKey`.
 
 | Client confirmations | Your action | Quote | Result |
 | --- | --- | --- | --- |
@@ -313,21 +313,23 @@ next. Quote the `requestId` when you contact support.
 | 403 email not verified | Verify the account's email address on sparkray.ai; the key is fine |
 | 403 model not available on this account | Pick another model; the key is fine |
 | 402 insufficient balance / spend cap | Top up the balance / raise the cap in the console |
-| 409 price changed | Quote again and ask again; never resubmit automatically |
+| 409 price changed | Quote again and ask again, then use a new `idempotencyKey`; never resubmit automatically |
 | 409 idempotency key reused | Look for the original task first; use a new key only when there is none or another paid task is wanted |
+| 413 request or file too large | Do not repeat it unchanged; upload large media and use the returned `sparkray://` reference |
 | 429 too many active tasks | Wait for a running task to finish |
 | 429 rate limit | Wait (honors `retryAfterSeconds` when present) |
 | 503 pricing unavailable | Retry the quote later; nothing was created |
 | network error / timeout / 5xx on create | The task may exist: call again with the same `idempotencyKey` and unchanged arguments |
 | network error / timeout / other 5xx on a prompt rewrite | It may be done and charged: call again with the same `idempotencyKey` and unchanged arguments |
 | 409 on a prompt rewrite | It is still running, or it failed without a charge: wait two minutes and repeat it once with the same `idempotencyKey`; use a new key only if the answer is 409 again |
+| 409 `IDEMPOTENCY_CONFLICT` on a prompt rewrite | The key belongs to a different rewrite: call again without `idempotencyKey` |
 | prompt rewrite failed or declined | Nothing was charged and the key is used up: try again without `idempotencyKey` |
 | any error while waiting for or reading a task | Read the same `taskId` again; never create it again |
 | confirmation expired, rejected or already used | Look for the task first; ask for a new confirmation only with the same `idempotencyKey` |
 
 Reads, quotes and purges are retried automatically a bounded number of times on network errors, 429
-and 5xx. A create or retry is retried only with its idempotency key. 400, 401, 402, 403, 404, 409 and
-410 are never retried.
+and 5xx. A create or retry is retried only with its idempotency key. 400, 401, 402, 403, 404, 409,
+410 and 413 are never retried.
 
 ## Webhooks
 
