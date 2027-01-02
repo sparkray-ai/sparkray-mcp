@@ -821,7 +821,8 @@ void test("a refusal that cannot succeed is final on both dialects: sent once, n
       const settled = action === large || tool === "sparkray_file_import" || (NEWER_SDK && replies.length === 1);
       assert.match(String(result.action), action === price && !settled ? lookFirst : action, name);
       assert.equal(lostNote.test(String(result.action)), !settled, name);
-      assert.equal(String(result.action).includes("sparkray_tasks_list"), !settled, name);
+      // A settled price change mentions the list too, for an earlier call with the same key.
+      assert.equal(String(result.action).includes("sparkray_tasks_list"), !settled || action === price, name);
       assert.equal(result.taskMayExist, NEWER_SDK && !settled ? true : undefined, name);
       assert.doesNotMatch(JSON.stringify(result), /same idempotencyKey|expectedCost/, name);
       if (args.idempotencyKey !== undefined) assert.equal(result.idempotencyKey, "key_used", name);
