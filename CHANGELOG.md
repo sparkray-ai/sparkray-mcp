@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- A high-cost create whose response was lost after the web confirmation was used can be repeated
+  with the same `confirmation_token` and `idempotencyKey` without a second approval. The server
+  process remembers the confirmations it has just used, per caller, for ten minutes.
+- `taskMayExist: true` on a create, retry or prompt-enhance error that leaves the outcome open.
+
+### Changed
+- Every answer of the spending confirmation flow (required, not approved, expired, already used,
+  outcome unknown) carries `idempotencyKey` and the next steps: look for the task first, and ask for
+  a new confirmation only with the same key.
+- An idempotency-key 409 points at the original task instead of suggesting a new key.
+- A create that returns a task which has already failed, expired or been canceled says so instead of
+  "Accepted".
+- Errors from `sparkray_task_get` and `sparkray_task_wait` carry `taskId` and say the task itself is
+  unaffected; `sparkray_prompt_enhance` errors carry `idempotencyKey`.
+
+### Fixed
+- An unverified email address and a model that is not available on the account are no longer reported
+  as a missing key permission, and a 402 with code `insufficient_balance` names the balance.
+
 ## 0.2.0 — Unreleased
 
 ### Added

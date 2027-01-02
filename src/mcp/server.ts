@@ -61,6 +61,7 @@ import {
 import {
   cancelResponseBody,
   catalogCacheKey,
+  ConsumedConfirmationRegistry,
   DEFAULT_CATALOG_CACHE_TTL_MS,
   hashPrincipal,
   type CatalogReadCache,
@@ -71,6 +72,8 @@ import { inferUploadContentType, UPLOAD_CONTENT_TYPES } from "./upload-types.js"
 const SERVER_NAME = "sparkray";
 const SERVER_VERSION = MCP_VERSION;
 const CONFIRMATION_KEY = "confirm_billable_operation";
+/* How long an expired confirmation_token can still be read (never used) to name its key. */
+const EXPIRED_TOKEN_READABLE_SECONDS = 3_600;
 const NON_NEGATIVE_USD_DECIMAL = /^[0-9]+(?:\.[0-9]+)?$/;
 const DEFAULT_PROGRESS_HEARTBEAT_MS = 15_000;
 const INLINE_THUMBNAIL_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
@@ -96,7 +99,7 @@ const idempotencyKeySchema = z
   .min(1)
   .max(200)
   .describe(
-    "Reuse the idempotencyKey returned by an earlier attempt of this exact request (after a timeout or transport error) so the server returns that task instead of creating and charging a second one. Omit for a new request.",
+    "Reuse the idempotencyKey returned by an earlier attempt of this exact request (after a timeout or transport error, or when its confirmation has to be requested again) so the server returns that task instead of creating and charging a second one. Omit for a new request.",
   );
 const taskStateSchema = z.enum(["queued", "running", "succeeded", "failed", "canceled", "expired"]);
 const uploadContentTypeSchema = z.enum(UPLOAD_CONTENT_TYPES);
@@ -493,6 +496,8 @@ const confirmationTokenStateSchema = z.object({
   maxCostUsd: z.string().optional(),
   quoteId: z.string().optional(),
   webConfirmationId: z.string().optional(),
+  // Unix seconds. Absent on tokens minted by earlier releases, whose signature expires on time.
+  expiresAt: z.number().optional(),
 });
 type ConfirmationTokenState = z.infer<typeof confirmationTokenStateSchema>;
 
@@ -995,6 +1000,12 @@ export interface SparkRayMcpFactoryOptions {
   highCostConfirmThresholdUsd?: string;
   /** Server-backed Layer-3 spending confirmation hook used in hosted OAuth mode. */
   spendConfirmation?: HostedSpendConfirmationClient;
+  /**
+   * Confirmations this process has just consumed. Share one registry between factories that are
+   * built per request, or a create whose response was lost cannot be repeated without asking the
+   * user again. Defaults to a registry private to this factory.
+   */
+  consumedConfirmations?: ConsumedConfirmationRegistry;
   /** Whether to fetch current available USD balance into confirmation prompts (defaults to true in hosted mode). */
   includeBalanceInConfirmation?: boolean;
   /** Maximum single-call wait seconds for sparkray_task_wait (defaults to 200s hosted, 300s local). */
@@ -1061,6 +1072,41 @@ function withPlainInputSchema<T extends Record<string, unknown>>(model: T): T {
   return { ...model, inputSchema: stripSchemaInternals(model.inputSchema) };
 }
 
+/**
+ * An identifier a newer SDK attaches to its errors. The pinned version does not, so it is read
+ * without assuming the field exists.
+ */
+function errorIdentifier(error: unknown, field: "taskId" | "idempotencyKey"): string | undefined {
+  if (error === null || typeof error !== "object") return undefined;
+  const value = (error as Record<string, unknown>)[field];
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/**
+ * 403s that say nothing about the key. Changing its permissions does not help with either, and
+ * `/v1/tasks` reports the second one only as `forbidden` plus this sentence.
+ */
+function accountRestriction(
+  error: unknown,
+): "email_not_verified" | "model_unavailable" | undefined {
+  if (!(error instanceof SparkRayPermissionError)) return undefined;
+  if (error.code === 40310) return "email_not_verified";
+  if (
+    error.code === 40303 ||
+    (error.code === "forbidden" &&
+      error.message.toLowerCase().includes("model isn't available on this account"))
+  )
+    return "model_unavailable";
+  return undefined;
+}
+
+/** The server's own sentence, without the SDK's "this key lacks the … permission (…)" around it. */
+function errorMessage(error: unknown): string {
+  if (!(error instanceof Error)) return "unknown error";
+  if (accountRestriction(error) === undefined) return error.message;
+  return /^this key lacks the \S+ permission \((.*)\)$/s.exec(error.message)?.[1] ?? error.message;
+}
+
 /** What the model should do next for each class of failure. */
 function errorAction(error: unknown): string | undefined {
   if (error instanceof SparkRayQuoteUnusableError)
@@ -1072,15 +1118,22 @@ function errorAction(error: unknown): string | undefined {
   if (error instanceof SparkRayPriceChangedError)
     return "Nothing was created: the price went up after the quote. Quote again, show the user the new USD amount and ask again; never resubmit automatically at a higher price.";
   if (error instanceof SparkRayIdempotencyConflictError)
-    return "This idempotency key was already used for a different request. Use a new key for a changed request; reuse a key only with the unchanged request.";
+    return "This idempotencyKey already belongs to an earlier request, so a task created with it may exist and be billed. Look for that task first with sparkray_tasks_list (or in the SparkRay console) and use its result when it is what the user asked for. A quote that changed between two attempts is enough to cause this. Use a new idempotencyKey only when that task does not exist, or when the user approves one more paid task.";
   if (error instanceof SparkRayPricingUnavailableError)
     return "Pricing is temporarily unavailable, so nothing was created. Retry the quote shortly; do not create without a usable quote.";
-  if (error instanceof SparkRayInsufficientBalanceError)
+  if (
+    error instanceof SparkRayInsufficientBalanceError ||
+    (error instanceof SparkRayPaymentRequiredError && error.code === "insufficient_balance")
+  )
     return "The USD balance is too low for this request. The user can top up their balance on sparkray.ai.";
   if (error instanceof SparkRaySpendCapExceededError)
     return "A spend cap on this key or workspace is reached. The account owner can raise it in the SparkRay console.";
   if (error instanceof SparkRayPaymentRequiredError)
     return "The request needs payment that is not available. Check the balance with sparkray_balance_get.";
+  if (accountRestriction(error) === "email_not_verified")
+    return "The account's email address is not verified. The user has to verify it on sparkray.ai first; changing the API key's permissions or topping up does not help.";
+  if (accountRestriction(error) === "model_unavailable")
+    return "This model is not available on this account. Pick another model with sparkray_models_list; changing the API key's permissions or topping up does not help.";
   if (error instanceof SparkRayPermissionError)
     return error.kind === "missing_capability"
       ? "This API key lacks the permission for this tool. The user can create a key with that permission in the SparkRay console; topping up does not help."
@@ -1106,13 +1159,19 @@ function errorAction(error: unknown): string | undefined {
   return undefined;
 }
 
-function toolError(error: unknown, extra: Record<string, unknown> = {}): CallToolResult {
-  const message = error instanceof Error ? error.message : "unknown error";
-  const action = errorAction(error);
+function toolError(
+  error: unknown,
+  extra: Record<string, unknown> = {},
+  action: string | undefined = errorAction(error),
+): CallToolResult {
   const details: Record<string, unknown> = {
-    error: message,
+    error: errorMessage(error),
     ...(error instanceof SparkRayError ? { type: error.name } : {}),
   };
+  for (const field of ["taskId", "idempotencyKey"] as const) {
+    const value = errorIdentifier(error, field);
+    if (value !== undefined) details[field] = value;
+  }
   if (error instanceof SparkRayApiError) {
     details.status = error.status;
     if (error.code !== undefined) details.code = error.code;
@@ -1133,6 +1192,74 @@ function toolError(error: unknown, extra: Record<string, unknown> = {}): CallToo
   Object.assign(details, extra);
   if (action !== undefined) details.action = action;
   return { isError: true, content: [{ type: "text", text: JSON.stringify(details) }] };
+}
+
+/**
+ * Whether a failed paid submission may still have been accepted. Arguments the SDK rejects locally
+ * (TypeError) never left this process; a 4xx answer is a refusal; a lost connection, a timeout, a
+ * cancellation, a 408, a 5xx or an unreadable success leaves the question open.
+ */
+function submissionOutcomeUnknown(error: unknown): boolean {
+  if (error instanceof SparkRayApiError)
+    return error.status < 400 || error.status === 408 || error.status >= 500;
+  return !(error instanceof TypeError);
+}
+
+/** Whether sending the same request again under the same key is the way forward. */
+function submissionRepeatable(error: unknown): boolean {
+  if (submissionOutcomeUnknown(error)) return true;
+  return (
+    error instanceof SparkRayApiError &&
+    !(
+      error instanceof SparkRayConflictError ||
+      error instanceof SparkRayInvalidRequestError ||
+      error instanceof SparkRayNotFoundError
+    )
+  );
+}
+
+/** A paid submission that did not return a task: always with its key, and with its task if known. */
+function submissionError(
+  error: unknown,
+  idempotencyKey: string,
+  extra: Record<string, unknown> = {},
+): CallToolResult {
+  const taskId = errorIdentifier(error, "taskId");
+  if (taskId !== undefined) {
+    return toolError(
+      error,
+      { idempotencyKey, taskStillExists: true, ...extra },
+      `Task ${taskId} was created and is billed normally. Follow it with sparkray_task_wait or sparkray_task_get; never create it again.`,
+    );
+  }
+  if (submissionOutcomeUnknown(error)) {
+    return toolError(
+      error,
+      { idempotencyKey, taskMayExist: true, ...extra },
+      "No usable answer came back, so the task may already have been created and be billed. Call this tool again with the same idempotencyKey and unchanged arguments - never a new key - and the server returns that task instead of creating a second one. sparkray_tasks_list also shows whether it exists.",
+    );
+  }
+  const action = errorAction(error);
+  if (!submissionRepeatable(error)) return toolError(error, { idempotencyKey, ...extra }, action);
+  // The SDK retries on its own and reports only the last answer, so an earlier attempt of this very
+  // call may have been accepted before this refusal.
+  return toolError(
+    error,
+    { idempotencyKey, ...extra },
+    `${action === undefined ? "" : `${action} `}When you repeat this request, pass the same idempotencyKey with unchanged arguments: if an earlier attempt was accepted, the server returns its task instead of creating a second one.`,
+  );
+}
+
+/** Reading a task failed. Whatever the reason, the task itself is untouched and must not be redone. */
+function taskReadError(error: unknown, taskId: string): CallToolResult {
+  if (error instanceof SparkRayWaitTimeoutError || error instanceof SparkRayNotFoundError)
+    return toolError(error, { taskId });
+  const cause = error instanceof SparkRayTransportError ? undefined : errorAction(error);
+  return toolError(
+    error,
+    { taskId },
+    `Only reading task ${taskId} failed: the task itself is not affected and is billed normally. Read it again with sparkray_task_wait or sparkray_task_get; never create it again.${cause === undefined ? "" : ` ${cause}`}`,
+  );
 }
 
 /** A task record as the model sees it: cost labeled, review state spelled out, files listed. */
@@ -1160,6 +1287,14 @@ function describeTask(task: TaskRecord): Record<string, unknown> {
   };
 }
 
+function createdNote(task: CreatedTask): string {
+  if (task.pendingVerification)
+    return "The task exists and is being verified. Keep this taskId and poll it with sparkray_task_wait; never resubmit.";
+  if (isTerminal(task) && task.state !== "succeeded")
+    return `This task has already ended as ${task.state}; nothing is running, so do not wait for it. Read it once with sparkray_task_get for errorCode, errorMessage and the final charge, and tell the user it did not succeed. The same idempotencyKey keeps returning this ended task; running the request again is a new paid task that needs the user's approval and a new idempotencyKey.`;
+  return "Accepted. estimatedCost is the USD reserved, not the final charge; the final charge is known once the task is settled. Poll with sparkray_task_wait; never create it again.";
+}
+
 function describeCreated(
   task: CreatedTask,
   check: Pick<QuoteCheck, "amountUsd" | "worstCaseUsd" | "maxCostUsd">,
@@ -1174,9 +1309,7 @@ function describeCreated(
     ...(check.maxCostUsd === undefined ? {} : { maxCostUsd: check.maxCostUsd }),
     confirmedBy,
     ...(confirmationId === undefined ? {} : { confirmationId }),
-    note: task.pendingVerification
-      ? "The task exists and is being verified. Keep this taskId and poll it with sparkray_task_wait; never resubmit."
-      : "Accepted. estimatedCost is the USD reserved, not the final charge; the final charge is known once the task is settled. Poll with sparkray_task_wait; never create it again.",
+    note: createdNote(task),
   };
 }
 
@@ -1513,6 +1646,37 @@ function declinedMessage(action: BillableState["action"]): string {
   }
 }
 
+/** A caller repeating an earlier attempt gets its key back even when this call stopped at the quote. */
+function echoSuppliedKey(args: { idempotencyKey?: string }): Record<string, unknown> {
+  return args.idempotencyKey === undefined ? {} : { idempotencyKey: args.idempotencyKey };
+}
+
+function spendToolName(action: "create_task" | "retry_task"): string {
+  return action === "retry_task" ? "sparkray_task_retry" : "sparkray_task_create";
+}
+
+/** Added wherever an approval is being asked for: it may have to be asked for again. */
+const KEEP_KEY_STEP =
+  "Keep idempotencyKey. If this confirmation ever has to be requested again, pass it as the idempotencyKey argument: when an earlier attempt already created the task, the server then returns that task instead of creating a second one.";
+
+/* The backend answers "not approved or was already consumed" to a rejected confirmation and to a
+   used one alike, and reports an expired one before it looks at whether it was used. A task may
+   therefore already exist behind every refusal except "still waiting". */
+function refusedConfirmationSteps(toolName: string, message: string): string[] {
+  if (/waiting for user approval/i.test(message)) {
+    return [
+      "This call submitted nothing. Ask the user to approve the request on the SparkRay confirmation page.",
+      `Only after the user confirms they approved it, call ${toolName} again with the same arguments (including confirmation_token when you have one).`,
+      KEEP_KEY_STEP,
+    ];
+  }
+  return [
+    "This call submitted nothing, but an earlier one may have used this confirmation and created the task. Look for it first with sparkray_tasks_list (or in the SparkRay console); if it is there, keep its taskId and do not create it again.",
+    `If it is not there and the user still wants it, call ${toolName} again without confirmation_token, with unchanged arguments and this idempotencyKey, to request a fresh confirmation. Never leave the key out: with it the server returns a task that already exists, without it a second paid task is created.`,
+    "If the user rejected the request, stop.",
+  ];
+}
+
 const SPEND_CONFIRMATION_UNAVAILABLE =
   "This MCP client cannot show a spend confirmation, so nothing was quoted or created. " +
   "Use the two-step flow instead: call sparkray_task_quote with the same model and input, show the user worstCaseUsd, " +
@@ -1594,17 +1758,30 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
     ttlSeconds: options.stateTtlSeconds ?? 600,
     bind: (ctx) => `${ctx.mcpReq.method}\0${principalBinding}`,
   });
+  const confirmationTtlSeconds = options.stateTtlSeconds ?? 300;
+  /* `expiresAt` inside the token decides how long it approves anything. The signature is valid for
+     longer only so that an expired token can still name the idempotency key it was issued for. */
   const confirmationCodec = createRequestStateCodec<ConfirmationTokenState>({
     key: createHash("sha256").update("sparkray.mcp.confirmation_token\0").update(secret).digest(),
-    ttlSeconds: options.stateTtlSeconds ?? 300,
+    ttlSeconds: confirmationTtlSeconds + EXPIRED_TOKEN_READABLE_SECONDS,
     bind: (ctx) => `confirmation_token\0${ctx.mcpReq.method}\0${principalBinding}`,
   });
+  const mintConfirmationToken = (
+    state: Omit<ConfirmationTokenState, "expiresAt">,
+    ctx: ServerContext,
+  ): Promise<string> =>
+    confirmationCodec.mint(
+      { ...state, expiresAt: Math.floor(Date.now() / 1_000) + confirmationTtlSeconds },
+      ctx,
+    );
+  const consumedConfirmations = options.consumedConfirmations ?? new ConsumedConfirmationRegistry();
 
   const instructions = isHosted
     ? "Use the live model catalog as the only source of model IDs and input schemas. Reading models, quotes, tasks, balance, usage, assets and characters is free. " +
       "Prompt enhancement is paid and needs form confirmation. Generation follows quote -> user approval -> create: sparkray_task_create and sparkray_task_retry take a free quote and ask the user to confirm the USD amount when this client supports confirmations; when it does not, they return the quote and a signed confirmation_token (or accept an explicit user-approved maxCostUsd). Never pass confirmation_token or raise maxCostUsd without explicit user approval. " +
       `Requests whose worst-case charge exceeds USD ${highCostConfirmThresholdUsd} on an OAuth connection require web confirmation on sparkray.ai before any funds are reserved. ` +
       "Keep every taskId and idempotencyKey you get back. After a timeout or transport error on a create, call again with the same idempotencyKey and unchanged arguments; never create under a new key. A task with reviewPending or pendingVerification exists and is being verified: keep polling, never resubmit. A wait timeout does not stop the task: resume waiting with the same taskId. " +
+      "If a spending confirmation has expired or was already used, look for the task with sparkray_tasks_list first, and request a new confirmation only with the same idempotencyKey. " +
       "A task's cost is a reservation until settled is true, then the final charge. There is no cancel API. " +
       "This hosted connector cannot read local files from the user's computer: use sparkray_file_import for direct public HTTPS files, or pass public HTTPS media URLs or saved sparkray://a/<id> asset references directly in model input fields."
     : "Use the live model catalog as the only source of model IDs and input schemas. Reading models, quotes, tasks, balance and usage is free. " +
@@ -1690,19 +1867,21 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
       const parsed = billableStateSchema.safeParse(ctx.mcpReq.requestState<BillableState>());
       if (!parsed.success) return { kind: "first_round" };
       const state = parsed.data;
+      const key = state.idempotencyKey === "" ? {} : { idempotencyKey: state.idempotencyKey };
       const expectedFp = fingerprint(action, stripArgs(args, ["confirmation_token"]));
       if (state.action !== action || state.fingerprint !== expectedFp) {
         return {
           kind: "refused",
           result: toolError(
             new Error("confirmed request state does not match the current tool arguments; nothing was done"),
+            key,
           ),
         };
       }
       if (state.webConfirmationId !== undefined) {
         const resp = inputResponse(ctx.mcpReq.inputResponses, CONFIRMATION_KEY);
         if (resp.kind === "elicit" && resp.action !== "accept") {
-          return { kind: "refused", result: toolError(new Error(declinedMessage(action))) };
+          return { kind: "refused", result: toolError(new Error(declinedMessage(action)), key) };
         }
         return { kind: "web_accepted", state };
       }
@@ -1712,7 +1891,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
         confirmationSchema,
       );
       if (confirmation?.confirm === true) return { kind: "accepted", state };
-      return { kind: "refused", result: toolError(new Error(declinedMessage(action))) };
+      return { kind: "refused", result: toolError(new Error(declinedMessage(action)), key) };
     }
 
     async function askToConfirm(
@@ -1754,6 +1933,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           new Error(
             "high-cost web confirmation is not configured on this hosted MCP server; no task was created",
           ),
+          { idempotencyKey },
         );
       }
       const expectedFp = fingerprint(action, stripArgs(args, ["confirmation_token"]));
@@ -1773,11 +1953,11 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           signal: ctx.mcpReq.signal,
         });
       } catch (error) {
-        return toolError(error);
+        return toolError(error, { idempotencyKey });
       }
 
       const paramSummary = formatPricingSummary(pricingSummary);
-      const toolName = action === "retry_task" ? "sparkray_task_retry" : "sparkray_task_create";
+      const toolName = spendToolName(action);
       if (canConfirmUrl(ctx)) {
         const requestState = await codec.mint(
           {
@@ -1797,7 +1977,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
             [CONFIRMATION_KEY]: inputRequired.elicitUrl({
               message:
                 `Worst-case charge USD ${check.worstCaseUsd} (quoted USD ${check.amountUsd}) for ${model} exceeds the USD ${highCostConfirmThresholdUsd} single-request confirmation threshold.${paramSummary} ` +
-                "Open the SparkRay confirmation page to approve or reject this request before any funds are reserved.",
+                `Open the SparkRay confirmation page to approve or reject this request before any funds are reserved. Idempotency-Key: ${idempotencyKey}`,
               url: created.confirmUrl,
             }),
           },
@@ -1805,7 +1985,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
         });
       }
 
-      const confirmationToken = await confirmationCodec.mint(
+      const confirmationToken = await mintConfirmationToken(
         {
           action,
           fingerprint: tokenFp,
@@ -1837,6 +2017,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
         nextSteps: [
           `Ask the user to open ${created.confirmUrl} and approve the spending confirmation for ${model} (quoted: USD ${check.amountUsd}, worst case: USD ${check.worstCaseUsd}).`,
           `Only after the user confirms they approved it on sparkray.ai, call ${toolName} again with the unchanged arguments plus confirmation_token.`,
+          KEEP_KEY_STEP,
         ],
       });
     }
@@ -1851,24 +2032,32 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
       submit: (expectedCost: string, idempotencyKey: string) => Promise<CreatedTask>,
     ): Promise<CallToolResult> {
       if (!options.spendConfirmation) {
-        return toolError(new Error("web confirmation verifier is not configured"));
+        return toolError(new Error("web confirmation verifier is not configured"), { idempotencyKey });
       }
-      try {
-        await options.spendConfirmation.consume({
-          confirmationId: webConfirmationId,
-          requestFingerprint: confirmationFingerprint(action, args),
-          signal: ctx.mcpReq.signal,
-        });
-      } catch (error) {
-        return structuredToolError({
-          error:
+      const requestFingerprint = confirmationFingerprint(action, args);
+      const confirmation = { confirmationId: webConfirmationId, requestFingerprint, idempotencyKey };
+      if (!consumedConfirmations.matches(principalHash, confirmation)) {
+        try {
+          await options.spendConfirmation.consume({
+            confirmationId: webConfirmationId,
+            requestFingerprint,
+            signal: ctx.mcpReq.signal,
+          });
+        } catch (error) {
+          const message =
             error instanceof Error
               ? error.message
-              : "spending confirmation has not been approved on sparkray.ai",
-          code: "web_confirmation_not_approved",
-          confirmationStatus: "web_confirmation_not_approved",
-          confirmationId: webConfirmationId,
-        });
+              : "spending confirmation has not been approved on sparkray.ai";
+          return structuredToolError({
+            error: message,
+            code: "web_confirmation_not_approved",
+            confirmationStatus: "web_confirmation_not_approved",
+            confirmationId: webConfirmationId,
+            idempotencyKey,
+            nextSteps: refusedConfirmationSteps(spendToolName(action), message),
+          });
+        }
+        consumedConfirmations.remember(principalHash, confirmation);
       }
       try {
         return jsonResult(
@@ -1880,7 +2069,21 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           ),
         );
       } catch (error) {
-        return toolError(error, { idempotencyKey });
+        if (!submissionRepeatable(error) || errorIdentifier(error, "taskId") !== undefined)
+          return submissionError(error, idempotencyKey, { confirmationId: webConfirmationId });
+        /* The user has approved exactly this request, and repeating it under the same key cannot
+           create a second task. A client that confirmed through a link never had a token. */
+        return submissionError(error, idempotencyKey, {
+          confirmationId: webConfirmationId,
+          confirmation_token: await mintConfirmationToken(
+            { action, fingerprint: requestFingerprint, idempotencyKey, ...check, webConfirmationId },
+            ctx,
+          ),
+          nextSteps: [
+            `Call ${spendToolName(action)} again with unchanged arguments plus this idempotencyKey and confirmation_token. The user does not have to approve again.`,
+            "If that is refused, look for the task with sparkray_tasks_list before asking the user for a new approval, and request it with the same idempotencyKey.",
+          ],
+        });
       }
     }
 
@@ -1893,30 +2096,27 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
       const suppliedToken =
         typeof args.confirmation_token === "string" ? args.confirmation_token : undefined;
       if (suppliedToken === undefined) return undefined;
+      const suppliedKey = typeof args.idempotencyKey === "string" ? args.idempotencyKey : undefined;
+      const unreadableToken = (reason: string): CallToolResult =>
+        toolError(
+          new Error(
+            `${reason}; call this tool again without confirmation_token to request a fresh confirmation, and pass the idempotencyKey that was returned with the token so that a task an earlier attempt created is returned instead of a second one`,
+          ),
+          suppliedKey === undefined ? {} : { idempotencyKey: suppliedKey },
+        );
       let verified: unknown;
       try {
         verified = await confirmationCodec.verify(suppliedToken, ctx);
       } catch (error) {
         const expired = error instanceof Error && error.message === "expired";
-        return toolError(
-          new Error(
-            expired
-              ? "confirmation_token has expired; call this tool again without confirmation_token to request a fresh confirmation"
-              : "invalid confirmation_token; call this tool again without confirmation_token to request a fresh confirmation",
-          ),
+        return unreadableToken(
+          expired ? "confirmation_token has expired" : "invalid confirmation_token",
         );
       }
       const parsed = confirmationTokenStateSchema.safeParse(verified);
-      if (!parsed.success) {
-        return toolError(
-          new Error(
-            "invalid confirmation_token; call this tool again without confirmation_token to request a fresh confirmation",
-          ),
-        );
-      }
+      if (!parsed.success) return unreadableToken("invalid confirmation_token");
       const tokenState = parsed.data;
       const expectedTokenFp = confirmationFingerprint(action, args);
-      const suppliedKey = typeof args.idempotencyKey === "string" ? args.idempotencyKey : undefined;
       const idempotencyMismatch =
         suppliedKey !== undefined && suppliedKey !== tokenState.idempotencyKey;
       if (
@@ -1928,6 +2128,29 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           new Error(
             "confirmation_token does not match the current tool arguments; call this tool again without confirmation_token to request a fresh confirmation",
           ),
+          { idempotencyKey: tokenState.idempotencyKey },
+          "The returned idempotencyKey belongs to the request this token was issued for. To repeat that request, use its original arguments with this key; a task it already created is then returned instead of a second one. Only a request the user really changed needs a new key.",
+        );
+      }
+      const expired =
+        tokenState.expiresAt !== undefined &&
+        tokenState.expiresAt < Math.floor(Date.now() / 1_000) &&
+        /* An approval this process has already used may still be repeated under its own key. */
+        !(
+          tokenState.webConfirmationId !== undefined &&
+          consumedConfirmations.matches(principalHash, {
+            confirmationId: tokenState.webConfirmationId,
+            requestFingerprint: expectedTokenFp,
+            idempotencyKey: tokenState.idempotencyKey,
+          })
+        );
+      if (expired) {
+        return toolError(
+          new Error(
+            "confirmation_token has expired; call this tool again without confirmation_token to request a fresh confirmation",
+          ),
+          { idempotencyKey: tokenState.idempotencyKey },
+          "An earlier attempt may have created the task: look for it first with sparkray_tasks_list (or in the SparkRay console). If it is not there, request the fresh confirmation with unchanged arguments and this idempotencyKey, so the server returns a task that already exists instead of creating a second one.",
         );
       }
       const check: Pick<QuoteCheck, "amountUsd" | "worstCaseUsd" | "maxCostUsd"> = {
@@ -1955,6 +2178,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           new Error(
             "this request requires web confirmation on sparkray.ai; a standard confirmation_token cannot bypass the high-cost confirmation gate",
           ),
+          { idempotencyKey: tokenState.idempotencyKey },
         );
       }
       try {
@@ -1966,7 +2190,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           ),
         );
       } catch (error) {
-        return toolError(error, { idempotencyKey: tokenState.idempotencyKey });
+        return submissionError(error, tokenState.idempotencyKey);
       }
     }
 
@@ -2011,12 +2235,12 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
               describeCreated(await submit(check.amountUsd, idempotencyKey), check, "max_cost_usd"),
             );
           } catch (error) {
-            return toolError(error, { idempotencyKey });
+            return submissionError(error, idempotencyKey);
           }
         }
         const availableBalanceUsd = await fetchAvailableBalanceNote(ctx);
         const quoteId = typeof quote.quoteId === "string" && quote.quoteId.length > 0 ? quote.quoteId : undefined;
-        const confirmationToken = await confirmationCodec.mint(
+        const confirmationToken = await mintConfirmationToken(
           {
             action,
             fingerprint: confirmationFingerprint(action, args),
@@ -2027,7 +2251,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           },
           ctx,
         );
-        const toolName = action === "retry_task" ? "sparkray_task_retry" : "sparkray_task_create";
+        const toolName = spendToolName(action);
         const balanceNote =
           availableBalanceUsd !== undefined ? `, available balance: USD ${availableBalanceUsd}` : "";
         return structuredToolError({
@@ -2045,6 +2269,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           nextSteps: [
             `Show the user the quote for ${model} (quoted: USD ${check.amountUsd}, worst case: USD ${check.worstCaseUsd}${balanceNote}) and ask for explicit approval.`,
             `After the user explicitly approves, call ${toolName} again with the unchanged arguments plus confirmation_token.`,
+            KEEP_KEY_STEP,
           ],
         });
       }
@@ -2080,7 +2305,9 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
       const { state } = confirmation;
       const { amountUsd, worstCaseUsd } = state;
       if (amountUsd === undefined || worstCaseUsd === undefined) {
-        return toolError(new Error("the confirmed quote is missing; nothing was created"));
+        return toolError(new Error("the confirmed quote is missing; nothing was created"), {
+          idempotencyKey: state.idempotencyKey,
+        });
       }
       const check: Pick<QuoteCheck, "amountUsd" | "worstCaseUsd" | "maxCostUsd"> = {
         amountUsd,
@@ -2107,6 +2334,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           new Error(
             "this request requires web confirmation on sparkray.ai; form confirmation cannot bypass the high-cost confirmation gate",
           ),
+          { idempotencyKey: state.idempotencyKey },
         );
       }
       try {
@@ -2118,7 +2346,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
           ),
         );
       } catch (error) {
-        return toolError(error, { idempotencyKey: state.idempotencyKey });
+        return submissionError(error, state.idempotencyKey);
       }
     }
 
@@ -2379,7 +2607,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
               signal: ctx.mcpReq.signal,
             });
           } catch (error) {
-            return toolError(error);
+            return taskReadError(error, taskId);
           }
         },
       );
@@ -2447,7 +2675,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
               signal: ctx.mcpReq.signal,
             });
           } catch (error) {
-            return toolError(error);
+            return taskReadError(error, taskId);
           } finally {
             if (heartbeat !== undefined) clearInterval(heartbeat);
           }
@@ -2613,9 +2841,12 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
             );
           }
           const { idempotencyKey: _, ...input } = args;
-          return safely(() => client.enhancePrompt(input, {
-            signal: ctx.mcpReq.signal, idempotencyKey: confirmation.state.idempotencyKey,
-          }));
+          const { idempotencyKey } = confirmation.state;
+          try {
+            return jsonResult(await client.enhancePrompt(input, { signal: ctx.mcpReq.signal, idempotencyKey }));
+          } catch (error) {
+            return submissionError(error, idempotencyKey);
+          }
         },
       );
 
@@ -2693,7 +2924,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
               submit,
             );
           } catch (error) {
-            return toolError(error);
+            return toolError(error, echoSuppliedKey(args));
           }
         },
       );
@@ -2787,7 +3018,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
               submit,
             );
           } catch (error) {
-            return toolError(error);
+            return toolError(error, echoSuppliedKey(args));
           }
         },
       );

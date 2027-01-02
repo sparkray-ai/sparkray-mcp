@@ -16,6 +16,7 @@ import {
   authCacheKey,
   BoundedSingleflightCache,
   cancelResponseBody,
+  ConsumedConfirmationRegistry,
   createCatalogReadCache,
   DEFAULT_AUTH_CACHE_MAX_ENTRIES,
   DEFAULT_MAX_RATE_LIMIT_BUCKETS,
@@ -852,6 +853,8 @@ export async function startHostedHttpServer(
       ? parseCatalogCacheTtlMs(options.catalogCacheTtlMs)
       : parseCatalogCacheTtlMs(process.env.SPARKRAY_MCP_CATALOG_CACHE_TTL_MS);
   const catalogCache = catalogCacheTtlMs > 0 ? createCatalogReadCache({ clock }) : undefined;
+  // Factories are built per request, so this has to outlive them.
+  const consumedConfirmations = new ConsumedConfirmationRegistry({ clock });
 
   // Authenticated traffic is limited strictly per connection or API key so users behind shared
   // egress IPs never share one bucket. Unauthenticated missing-token and invalid-token floods use
@@ -1317,6 +1320,7 @@ export async function startHostedHttpServer(
           capabilities: identity.capabilities ?? ["run_models", "read_tasks", "read_balance"],
           highCostConfirmThresholdUsd: identity.highCostConfirmThresholdUsd ?? defaultThresholdUsd,
           spendConfirmation,
+          consumedConfirmations,
           includeBalanceInConfirmation: true,
           maxWaitSeconds,
           progressHeartbeatMs,

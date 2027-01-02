@@ -11,6 +11,8 @@ export const DEFAULT_CATALOG_CACHE_TTL_MS = 60_000;
 export const MAX_CATALOG_CACHE_TTL_MS = 300_000;
 export const DEFAULT_CATALOG_CACHE_MAX_ENTRIES = 256;
 export const DEFAULT_CATALOG_CACHE_MAX_BYTES = 16 * 1_024 * 1_024;
+export const DEFAULT_CONSUMED_CONFIRMATION_TTL_MS = 10 * 60_000;
+export const DEFAULT_CONSUMED_CONFIRMATION_MAX_ENTRIES = 10_000;
 
 export interface BoundedSingleflightCacheOptions {
   maxEntries: number;
@@ -236,6 +238,57 @@ export function catalogCacheKey(
 
 export function hashPrincipal(principalBinding: string): string {
   return createHash("sha256").update(principalBinding).digest("hex");
+}
+
+/** One spending confirmation that the backend has already accepted as used. */
+export interface ConsumedConfirmation {
+  confirmationId: string;
+  requestFingerprint: string;
+  idempotencyKey: string;
+}
+
+/**
+ * Remembers which web spending confirmations this process has just consumed, so that a create whose
+ * response was lost can be repeated without a second approval. A confirmation is single-use on the
+ * backend: without this record the repeat is refused before it can reach the idempotent create.
+ *
+ * A record matches only when the caller, the confirmation, the request and the idempotency key are
+ * all the same, so the most a match can ever do is send the same create under the same key again -
+ * which the backend answers with the original task. Entries are bounded in number and expire a fixed
+ * time after the confirmation was consumed; a match does not extend them.
+ */
+export class ConsumedConfirmationRegistry {
+  private readonly entries: BoundedSingleflightCache<ConsumedConfirmation>;
+  private readonly ttlMs: number;
+
+  constructor(options: { maxEntries?: number; ttlMs?: number; clock?: () => number } = {}) {
+    this.entries = new BoundedSingleflightCache<ConsumedConfirmation>({
+      maxEntries: options.maxEntries ?? DEFAULT_CONSUMED_CONFIRMATION_MAX_ENTRIES,
+      ...(options.clock === undefined ? {} : { clock: options.clock }),
+    });
+    this.ttlMs = options.ttlMs ?? DEFAULT_CONSUMED_CONFIRMATION_TTL_MS;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  remember(principalHash: string, confirmation: ConsumedConfirmation): void {
+    this.entries.set(this.key(principalHash, confirmation), { ...confirmation }, this.ttlMs);
+  }
+
+  matches(principalHash: string, confirmation: ConsumedConfirmation): boolean {
+    const found = this.entries.get(this.key(principalHash, confirmation));
+    return (
+      found.hit &&
+      found.value.requestFingerprint === confirmation.requestFingerprint &&
+      found.value.idempotencyKey === confirmation.idempotencyKey
+    );
+  }
+
+  private key(principalHash: string, confirmation: ConsumedConfirmation): string {
+    return JSON.stringify([principalHash, confirmation.confirmationId]);
+  }
 }
 
 /** Clamp positive auth cache TTL to the safe 15s-30s range (default 20s). */

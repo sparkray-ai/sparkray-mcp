@@ -266,8 +266,21 @@ Task creation and retry follow **quote → approval → create** and fail closed
 Each create or retry sends an `Idempotency-Key`. Pass `idempotencyKey` yourself, or let the server
 generate one; either way the result (and any error) echoes the key that was sent. After a timeout or
 connection error, the model calls the tool again with **the same key and unchanged arguments** —
-the server then returns the original task instead of creating and charging a second one. A changed
-request needs a new key (reusing a key for a different request is a 409).
+the server then returns the original task instead of creating and charging a second one. An error
+that leaves the outcome open says so with `taskMayExist: true`.
+
+Reusing a key for a different request is a 409. The quoted amount is part of the request, so a price
+that moved between two attempts causes the same 409: look for the original task with
+`sparkray_tasks_list` before using a new key.
+
+If a create comes back with a task that has already `failed`, `expired` or been `canceled`, the
+result says so instead of asking the model to keep polling.
+
+On the hosted server, a high-cost confirmation on sparkray.ai can be used once. When the response of
+the create that used it is lost, call the tool again with the same `confirmation_token` and
+`idempotencyKey`: for about ten minutes the same server process accepts the repeat without a new
+approval. Otherwise the refusal carries the `idempotencyKey` and the next steps: look for the task
+first, and request a new confirmation only with that key, which returns a task that already exists.
 
 ## Results and money labels
 
@@ -295,13 +308,17 @@ next. Quote the `requestId` when you contact support.
 | --- | --- |
 | 401 | Check `SPARKRAY_API_KEY` in the client configuration |
 | 403 missing permission | The key lacks that permission; topping up does not help |
+| 403 email not verified | Verify the account's email address on sparkray.ai; the key is fine |
+| 403 model not available on this account | Pick another model; the key is fine |
 | 402 insufficient balance / spend cap | Top up the balance / raise the cap in the console |
 | 409 price changed | Quote again and ask again; never resubmit automatically |
-| 409 idempotency key reused | Use a new key for a changed request |
+| 409 idempotency key reused | Look for the original task first; use a new key only when there is none or another paid task is wanted |
 | 429 too many active tasks | Wait for a running task to finish |
 | 429 rate limit | Wait (honors `retryAfterSeconds` when present) |
 | 503 pricing unavailable | Retry the quote later; nothing was created |
-| network error / timeout on create | Call again with the same `idempotencyKey` |
+| network error / timeout / 5xx on create | The task may exist: call again with the same `idempotencyKey` and unchanged arguments |
+| any error while waiting for or reading a task | Read the same `taskId` again; never create it again |
+| confirmation expired, rejected or already used | Look for the task first; ask for a new confirmation only with the same `idempotencyKey` |
 
 Reads, quotes and purges are retried automatically a bounded number of times on network errors, 429
 and 5xx. A create or retry is retried only with its idempotency key. 400, 401, 402, 403, 404, 409 and
