@@ -2745,7 +2745,7 @@ export function createSparkRayMcpFactory(options: SparkRayMcpFactoryOptions = {}
             const rows = await compareQuotes(client, models, input, { signal: ctx.mcpReq.signal });
             const text = [
               "Model | USD | Unit | Error",
-              ...rows.map(row => [row.model, row.usdAmount, row.unit, row.error]
+              ...rows.map(row => [row.model, row.usdAmount, row.unit, "error" in row ? row.error : undefined]
                 .map(cell => (cell ?? "").replace(/[|\r\n]/g, " ")).join(" | ")),
             ].join("\n");
             return { structuredContent: { result: rows }, content: [{ type: "text", text }] };

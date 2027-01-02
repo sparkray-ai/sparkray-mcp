@@ -1185,6 +1185,8 @@ void test("hosted imports HTTPS only, compares exact quotes and exposes Studio p
     const rows = (result.structuredContent as { result: { model: string; error?: string }[] }).result;
     assert.deepEqual(rows.map(row => row.model), ["b", "a", "bad"]);
     assert.ok(rows[2]?.error);
+    const table = (result.content as { text: string }[])[0]!.text.split("\n");
+    assert.deepEqual(table.slice(1), ["b | 2 | per_image | ", "a | 10 | per_image | ", `bad |  |  | ${rows[2]?.error}`]);
     assert.equal(api.seen.filter(call => call.path === "/api/v1/jobs/quote").length, 3);
     const prompts = await client.listPrompts();
     assert.equal(prompts.prompts.length, 5);
