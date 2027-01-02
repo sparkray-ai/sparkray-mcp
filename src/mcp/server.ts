@@ -1100,11 +1100,27 @@ function accountRestriction(
   return undefined;
 }
 
+/**
+ * What went wrong, without the way out a newer SDK appends for its own callers ("send the same
+ * request again, including expectedCost …"). A tool caller is told what to do in `action` and
+ * `nextSteps`, in terms of tool arguments, and finds the identifiers in their own fields.
+ */
+function withoutRecoveryNote(error: Error): string {
+  const taskId = errorIdentifier(error, "taskId");
+  const start = error.message.lastIndexOf(
+    taskId === undefined
+      ? " The task may already have been created. Send the same request again "
+      : ` Task ${taskId} was created and is billed normally. Use this ID `,
+  );
+  return start === -1 ? error.message : error.message.slice(0, start);
+}
+
 /** The server's own sentence, without the SDK's "this key lacks the … permission (…)" around it. */
 function errorMessage(error: unknown): string {
   if (!(error instanceof Error)) return "unknown error";
-  if (accountRestriction(error) === undefined) return error.message;
-  return /^this key lacks the \S+ permission \((.*)\)$/s.exec(error.message)?.[1] ?? error.message;
+  const message = withoutRecoveryNote(error);
+  if (accountRestriction(error) === undefined) return message;
+  return /^this key lacks the \S+ permission \((.*)\)$/s.exec(message)?.[1] ?? message;
 }
 
 /** What the model should do next for each class of failure. */
@@ -1194,27 +1210,43 @@ function toolError(
   return { isError: true, content: [{ type: "text", text: JSON.stringify(details) }] };
 }
 
+/** A 4xx, except 408: the server looked at the request and created nothing for it. */
+function isRefusal(error: unknown): boolean {
+  return (
+    error instanceof SparkRayApiError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408
+  );
+}
+
 /**
- * Whether a failed paid submission may still have been accepted. Arguments the SDK rejects locally
- * (TypeError) never left this process; a 4xx answer is a refusal; a lost connection, a timeout, a
+ * Whether a failed paid submission may still have been accepted. A newer SDK says so itself, having
+ * seen every attempt. Otherwise the last answer decides: arguments the SDK rejects locally
+ * (TypeError) never left this process and a refusal created nothing; a lost connection, a timeout, a
  * cancellation, a 408, a 5xx or an unreadable success leaves the question open.
  */
 function submissionOutcomeUnknown(error: unknown): boolean {
-  if (error instanceof SparkRayApiError)
-    return error.status < 400 || error.status === 408 || error.status >= 500;
-  return !(error instanceof TypeError);
+  if (
+    error !== null &&
+    typeof error === "object" &&
+    "outcomeUnknown" in error &&
+    typeof error.outcomeUnknown === "boolean"
+  )
+    return error.outcomeUnknown;
+  return !isRefusal(error) && !(error instanceof TypeError);
 }
 
 /** Whether sending the same request again under the same key is the way forward. */
 function submissionRepeatable(error: unknown): boolean {
+  // The key belongs to a different request, so repeating this one is refused every time.
+  if (error instanceof SparkRayIdempotencyConflictError) return false;
   if (submissionOutcomeUnknown(error)) return true;
-  return (
-    error instanceof SparkRayApiError &&
-    !(
-      error instanceof SparkRayConflictError ||
-      error instanceof SparkRayInvalidRequestError ||
-      error instanceof SparkRayNotFoundError
-    )
+  return !(
+    error instanceof TypeError ||
+    error instanceof SparkRayConflictError ||
+    error instanceof SparkRayInvalidRequestError ||
+    error instanceof SparkRayNotFoundError
   );
 }
 
@@ -1232,14 +1264,17 @@ function submissionError(
       `Task ${taskId} was created and is billed normally. Follow it with sparkray_task_wait or sparkray_task_get; never create it again.`,
     );
   }
+  const action = errorAction(error);
   if (submissionOutcomeUnknown(error)) {
     return toolError(
       error,
       { idempotencyKey, taskMayExist: true, ...extra },
-      "No usable answer came back, so the task may already have been created and be billed. Call this tool again with the same idempotencyKey and unchanged arguments - never a new key - and the server returns that task instead of creating a second one. sparkray_tasks_list also shows whether it exists.",
+      // Its own action already says that a task may exist, and to look for it.
+      error instanceof SparkRayIdempotencyConflictError
+        ? action
+        : `${isRefusal(error) ? "Only the last attempt was refused; an earlier one got no usable answer" : "No usable answer came back"}, so the task may already have been created and be billed. Call this tool again with the same idempotencyKey and unchanged arguments - never a new key - and the server returns that task instead of creating a second one. sparkray_tasks_list also shows whether it exists.`,
     );
   }
-  const action = errorAction(error);
   if (!submissionRepeatable(error)) return toolError(error, { idempotencyKey, ...extra }, action);
   // The SDK retries on its own and reports only the last answer, so an earlier attempt of this very
   // call may have been accepted before this refusal.

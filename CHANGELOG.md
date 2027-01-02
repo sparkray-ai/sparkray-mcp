@@ -17,6 +17,9 @@
   "Accepted".
 - Errors from `sparkray_task_get` and `sparkray_task_wait` carry `taskId` and say the task itself is
   unaffected; `sparkray_prompt_enhance` errors carry `idempotencyKey`.
+- With an SDK that reports on every attempt of a create, `taskMayExist` also covers a refusal that
+  follows a lost answer, and the SDK's own recovery advice is left out of `error`, so `action` and
+  `nextSteps` are the only instructions.
 
 ### Fixed
 - An unverified email address and a model that is not available on the account are no longer reported

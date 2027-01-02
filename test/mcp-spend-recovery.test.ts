@@ -3,7 +3,15 @@ import { test } from "node:test";
 
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { createMcpHandler } from "@modelcontextprotocol/server";
-import { SparkRayApiError, SparkRayClient } from "@sparkray/sdk";
+import * as sdk from "@sparkray/sdk";
+import {
+  SparkRayApiError,
+  SparkRayClient,
+  SparkRayIdempotencyConflictError,
+  SparkRayInsufficientBalanceError,
+  SparkRayPriceChangedError,
+  SparkRayTransportError,
+} from "@sparkray/sdk";
 
 import { ConsumedConfirmationRegistry } from "../src/mcp/cache.js";
 import { startHostedHttpServer } from "../src/mcp/hosted.js";
@@ -12,6 +20,12 @@ import {
   type HostedSpendConfirmationClient,
   type SparkRayMcpFactoryOptions,
 } from "../src/mcp/server.js";
+
+/**
+ * Releases after the pinned one have a class for each account restriction, and look at every attempt
+ * of a create before they report it. These tests hold with both.
+ */
+const NEWER_SDK = "SparkRayEmailNotVerifiedError" in sdk;
 
 const MODEL = "family/model";
 const STATE_SECRET = "0123456789abcdef0123456789abcdef";
@@ -628,6 +642,97 @@ void test("a task id on the SDK's error reaches the caller with an instruction t
   }
 });
 
+void test("the SDK's own way out is not repeated next to the tool's", async () => {
+  const api = backend();
+  const client = new SparkRayClient({
+    apiKey: "sk-sr-test_0000",
+    apiBaseUrl: "http://127.0.0.1:4030",
+    fetch: api.fetch,
+    retryBaseDelayMs: 1,
+  });
+  const connection = await direct(api, { client });
+  const unavailable = () => unifiedError(503, "service_unavailable", "temporarily unavailable");
+  try {
+    for (const [name, answers, error, mayExist] of [
+      ["every answer unusable", [unavailable(), unavailable(), unavailable()], /^temporarily unavailable\.?$/, true],
+      [
+        "refused after a lost answer",
+        [unavailable(), unifiedError(402, "insufficient_balance", "insufficient balance")],
+        /^insufficient balance\.?$/,
+        NEWER_SDK ? true : undefined,
+      ],
+      [
+        "unreadable success that names its task",
+        [Response.json({ ok: true }, { status: 202, headers: { "x-sparkray-task-id": "sr_named" } })],
+        /^[^.]*\.?$/,
+        NEWER_SDK ? undefined : true,
+      ],
+    ] as const) {
+      api.state.createAnswers = [...answers];
+      const result = await connection.call(CREATE, { ...ARGS, maxCostUsd: "5" });
+      assert.match(String(result.error), error, name);
+      assert.ok(!String(result.error).includes(String(result.idempotencyKey)), name);
+      assert.equal(result.taskMayExist, mayExist, name);
+      if (mayExist) assert.match(String(result.action), /may already have been created/, name);
+      else if (name.startsWith("unreadable")) assert.equal(result.taskId, "sr_named", name);
+    }
+  } finally {
+    await connection.close();
+  }
+});
+
+void test("an SDK that has seen every attempt decides whether the task may exist", async () => {
+  const api = backend();
+  const client = new SparkRayClient({
+    apiKey: "sk-sr-test_0000",
+    apiBaseUrl: "http://127.0.0.1:4030",
+    fetch: api.fetch,
+  });
+  const connection = await direct(api, { client });
+  const fail = async (error: Error, outcomeUnknown: boolean): Promise<Json> => {
+    if (outcomeUnknown)
+      error.message +=
+        ". The task may already have been created. Send the same request again unchanged, including expectedCost 3.50, with idempotency key key_sdk to get that task back without paying twice.";
+    client.createTask = () =>
+      Promise.reject(Object.assign(error, { idempotencyKey: "key_sdk", outcomeUnknown }));
+    return connection.call(CREATE, { ...ARGS, maxCostUsd: "5", idempotencyKey: "key_sdk" });
+  };
+  const price = () =>
+    new SparkRayPriceChangedError("review the updated price", { status: 409, code: 40901 });
+  const balance = () =>
+    new SparkRayInsufficientBalanceError("insufficient balance", { status: 402, code: 40201 });
+  try {
+    for (const error of [price(), balance()]) {
+      const message = error.message;
+      const result = await fail(error, true);
+      assert.equal(result.error, `${message}.`);
+      assert.equal(result.taskMayExist, true);
+      assert.match(String(result.action), /^Only the last attempt was refused.*same idempotencyKey/);
+      assert.doesNotMatch(JSON.stringify(result), /[Nn]othing was created|expectedCost/);
+    }
+
+    const conflict = await fail(
+      new SparkRayIdempotencyConflictError("use a new idempotency key for a different request", {
+        status: 409,
+        code: "task_creation_failed",
+      }),
+      true,
+    );
+    assert.equal(conflict.taskMayExist, true);
+    assert.match(String(conflict.action), /Look for that task first/);
+    assert.doesNotMatch(String(conflict.action), /Call this tool again/);
+
+    const refusedPrice = await fail(price(), false);
+    assert.equal(refusedPrice.taskMayExist, undefined);
+    assert.match(String(refusedPrice.action), /^Nothing was created: the price went up/);
+    const stopped = await fail(new SparkRayTransportError("request was cancelled"), false);
+    assert.equal(stopped.taskMayExist, undefined);
+    assert.match(String(stopped.action), /same idempotencyKey/);
+  } finally {
+    await connection.close();
+  }
+});
+
 void test("a failed read while waiting keeps the task id and never suggests creating again", async () => {
   const api = backend();
   const connection = await direct(api);
@@ -683,15 +788,15 @@ void test("account restrictions and a low balance are not reported as a key perm
   const email = "Please verify your email address before uploading files.";
   const unavailable = "This model isn't available on this account.";
   try {
-    for (const [answer, message, action] of [
-      [Response.json({ code: 40310, msg: email, data: null }, { status: 403 }), email, /email address is not verified/],
-      [unifiedError(403, "forbidden", unavailable), unavailable, /not available on this account/],
-      [Response.json({ code: 40303, msg: unavailable, data: null }, { status: 403 }), unavailable, /not available on this account/],
+    for (const [answer, type, message, action] of [
+      [Response.json({ code: 40310, msg: email, data: null }, { status: 403 }), "SparkRayEmailNotVerifiedError", email, /email address is not verified/],
+      [unifiedError(403, "forbidden", unavailable), "SparkRayModelUnavailableError", unavailable, /not available on this account/],
+      [Response.json({ code: 40303, msg: unavailable, data: null }, { status: 403 }), "SparkRayModelUnavailableError", unavailable, /not available on this account/],
     ] as const) {
       api.state.creates = 0;
       api.state.createAnswers = [answer];
       const result = await connection.call(CREATE, args);
-      assert.equal(result.type, "SparkRayPermissionError");
+      assert.equal(result.type, NEWER_SDK ? type : "SparkRayPermissionError");
       assert.equal(result.error, message);
       assert.match(String(result.action), action);
       assert.doesNotMatch(String(result.action), /lacks the permission|create a key/);
