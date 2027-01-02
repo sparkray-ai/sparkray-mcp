@@ -1164,7 +1164,7 @@ function errorAction(error: unknown): string | undefined {
   if (error instanceof SparkRayWaitTimeoutError)
     return `Task ${error.taskId} still exists and keeps running (and is billed normally). Resume waiting with sparkray_task_wait or sparkray_task_get for this taskId; never create the task again.`;
   if (error instanceof SparkRayPriceChangedError)
-    return `The price went up after the quote, so this request was refused and not charged. Do not repeat this call: its idempotencyKey may be used up. If an earlier call with this idempotencyKey got no answer, first wait a minute and look for its task with sparkray_tasks_list. Otherwise ${CONFIRM_NEW_PRICE}`;
+    return `The price went up after the quote, so this request was refused and not charged. Do not repeat this call: its idempotencyKey may be used up. If an earlier call with this idempotencyKey got no answer, first wait a minute and look for its task with sparkray_tasks_list and use that one. If there was no such call, or there is no task or it failed: ${CONFIRM_NEW_PRICE}`;
   if (isTooLarge(error))
     return "The request or file is too large, so nothing was created or charged. Do not repeat this call unchanged. Use a smaller file, or upload large media with sparkray_upload_file or sparkray_file_import and put the returned sparkray:// reference in the model input.";
   if (error instanceof SparkRayIdempotencyConflictError)

@@ -741,7 +741,7 @@ void test("an SDK that has seen every attempt decides whether the task may exist
     assert.match(String(settled.action), /^The price went up after the quote, so this request was refused and not charged\./);
     assert.match(
       String(settled.action),
-      /If an earlier call with this idempotencyKey got no answer, first wait a minute and look for its task with sparkray_tasks_list\. Otherwise quote again/,
+      /If an earlier call with this idempotencyKey got no answer, first wait a minute and look for its task with sparkray_tasks_list and use that one\. If there was no such call, or there is no task or it failed: quote again/,
     );
     assert.doesNotMatch(String(settled.action), /may have created/);
     for (const refused of [lostBefore, settled])
